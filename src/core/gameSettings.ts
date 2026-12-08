@@ -23,8 +23,8 @@ const AUTO_THEME = 'auto';
 /** Значение `settings.theme`, с которым игра сравнивает все остальные темы. */
 const DARK_THEME = 'dark';
 
-/** Значение `settings.base`, при котором игра грузит тайлы CartoDB. */
 const CARTO_DB_BASE = 'cdb';
+const OPEN_FREE_MAP_BASE = 'ofm';
 
 /**
  * Читаемые SVP настройки игры с типами их значений.
@@ -46,7 +46,6 @@ interface IGameSettings {
   lang: string;
   /** Тема: 'auto' - по системной, остальные сравниваются с 'dark'. */
   theme: string;
-  /** Базовая карта: 'cdb' - тайлы CartoDB, 'osm', 'goo', остальные - пустая. */
   base: string;
 }
 
@@ -119,16 +118,10 @@ export function isGameDarkTheme(): boolean {
   return theme === DARK_THEME;
 }
 
-/**
- * Подложка карты у игрока - тайлы CartoDB. Только у них игра при тёмной теме
- * берёт тёмный вариант (`dark_all` в `setBaselayer`), остальные базы остаются
- * светлыми при любой теме.
- *
- * Отсутствующее в ключе поле не заменяется дефолтом: игра в этом случае берёт
- * `'osm'` (`getSettings('base') || 'osm'`), а не свой дефолт `'cdb'`.
- */
-export function isGameCartoDbBaselayer(): boolean {
-  return readGameSetting('base') === CARTO_DB_BASE;
+export function supportsDarkGameBaselayer(): boolean {
+  // У setBaselayer свой фолбэк для пустого поля в сохранённых настройках.
+  const base = readGameSetting('base') || OPEN_FREE_MAP_BASE;
+  return base === CARTO_DB_BASE || base === OPEN_FREE_MAP_BASE;
 }
 
 /**

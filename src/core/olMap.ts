@@ -82,6 +82,8 @@ export interface IOlTileSource {
 
 export interface IOlLayer {
   get(key: string): unknown;
+  getClassName?(): string;
+  getLayers?(): { getArray(): IOlLayer[] };
   getSource(): IOlVectorSource | null;
   setVisible?(visible: boolean): void;
   getVisible?(): boolean;
@@ -90,7 +92,7 @@ export interface IOlLayer {
 export function hasTileSource(layer: IOlLayer): layer is IOlLayer & {
   setSource(source: unknown): void;
 } {
-  return 'setSource' in layer && typeof (layer as Record<string, unknown>).setSource === 'function';
+  return 'setSource' in layer && typeof layer.setSource === 'function';
 }
 
 export interface IOlInteraction {

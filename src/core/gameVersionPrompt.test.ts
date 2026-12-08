@@ -51,6 +51,20 @@ describe('ensureSbgVersionSupported', () => {
     expect(confirmSpy).not.toHaveBeenCalled();
   });
 
+  test.each([
+    { version: '0.7.1', shouldStart: false, confirmCalls: 1 },
+    { version: '0.7.2', shouldStart: true, confirmCalls: 0 },
+  ])(
+    'на $version при ответе «Отмена» запуск: $shouldStart, вызовов confirm: $confirmCalls',
+    ({ version, shouldStart, confirmCalls }) => {
+      setDetectedVersionForTest(version);
+      confirmSpy.mockReturnValue(false);
+
+      expect(ensureSbgVersionSupported()).toBe(shouldStart);
+      expect(confirmSpy).toHaveBeenCalledTimes(confirmCalls);
+    },
+  );
+
   test('несовместимая версия + OK → запускаем скрипт', () => {
     setDetectedVersionForTest(UNSUPPORTED_VERSION);
     confirmSpy.mockReturnValue(true);

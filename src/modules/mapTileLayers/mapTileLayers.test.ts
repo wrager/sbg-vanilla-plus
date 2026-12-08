@@ -1,4 +1,4 @@
-import { mapTileLayers, findBaseTileLayer } from './mapTileLayers';
+import { mapTileLayers, findBaseLayers } from './mapTileLayers';
 import type { IOlLayer, IOlMap, IOlTileSource, IOlVectorSource, IOlView } from '../../core/olMap';
 import { hasTileSource } from '../../core/olMap';
 
@@ -21,6 +21,8 @@ function makeTileLayer(
   let currentSource = source;
   return {
     get: (key: string) => (key === 'name' ? name : undefined),
+    getClassName: () =>
+      name === 'base' || name === 'tiles' ? 'ol-layer__base' : 'ol-layer__' + name,
     getSource: () => currentSource,
     setSource: jest.fn((s: IOlVectorSource | null) => {
       currentSource = s;
@@ -92,11 +94,6 @@ function createLayersConfigPopup(savedBaselayer = 'osm'): HTMLElement {
   return popup;
 }
 
-// Разметка `.layers-config` popup в SBG 0.6.1 расширена: в `layers-config__list`
-// рядом с baselayer-radio появились секции Objects (checkbox'ы) и Highlighter
-// (select'ы). Наша injection-логика ищет `input[name="baselayer"][value="goo"]`
-// внутри popup и вставляет custom-опции после её `.layers-config__entry`-обёртки
-// — этот путь должен остаться устойчивым к новым секциям.
 function createLayersConfigPopupBeta(savedBaselayer = 'osm'): HTMLElement {
   const popup = document.createElement('div');
   popup.className = 'layers-config popup pp-center hidden';
@@ -172,32 +169,30 @@ describe('hasTileSource', () => {
   });
 });
 
-// ── findBaseTileLayer ────────────────────────────────────────────────────────
-
-describe('findBaseTileLayer', () => {
-  test('finds first non-points layer with setSource', () => {
+describe('findBaseLayers', () => {
+  test('находит одиночную подложку по классу слоя', () => {
     const tileLayer = makeTileLayer('base');
     const pointsLayer = makeVectorLayer('points');
     const olMap = makeMap([tileLayer, pointsLayer]);
-    expect(findBaseTileLayer(olMap)).toBe(tileLayer);
+    expect(findBaseLayers(olMap)?.raster).toBe(tileLayer);
   });
 
   test('skips points layer', () => {
     const pointsLayer = makeVectorLayer('points');
     const tileLayer = makeTileLayer('tiles');
     const olMap = makeMap([pointsLayer, tileLayer]);
-    expect(findBaseTileLayer(olMap)).toBe(tileLayer);
+    expect(findBaseLayers(olMap)?.raster).toBe(tileLayer);
   });
 
   test('returns null when no tile layer found', () => {
     const pointsLayer = makeVectorLayer('points');
     const olMap = makeMap([pointsLayer]);
-    expect(findBaseTileLayer(olMap)).toBeNull();
+    expect(findBaseLayers(olMap)).toBeNull();
   });
 
   test('returns null for empty layers', () => {
     const olMap = makeMap([]);
-    expect(findBaseTileLayer(olMap)).toBeNull();
+    expect(findBaseLayers(olMap)).toBeNull();
   });
 });
 
@@ -237,6 +232,175 @@ jest.mock('../../core/olMap', () => {
 import { getOlMap } from '../../core/olMap';
 
 const mockGetOlMap = getOlMap as jest.MockedFunction<typeof getOlMap>;
+
+describe('Подложки SBG 0.7.2', () => {
+  function makeBaseLayer(kind: string, visible: boolean) {
+    return {
+      ...makeTileLayer(kind),
+      getClassName: () => 'ol-layer__base ' + kind,
+      getVisible: () => visible,
+      setVisible: (value: boolean) => {
+        visible = value;
+      },
+    };
+  }
+
+  function prepareMap(stock: string) {
+    const isVector = stock === 'ofm' || stock === 'cdb';
+    const vector = makeBaseLayer('vector', isVector);
+    const raster = makeBaseLayer('raster', !isVector);
+    const regions = makeTileLayer('regions');
+    const group = {
+      ...makeVectorLayer(''),
+      getLayers: () => ({ getArray: () => [vector, raster] }),
+    };
+    mockGetOlMap.mockResolvedValue(makeMap([group, regions, makeTileLayer('lines')]));
+    const popup = createLayersConfigPopupBeta();
+    const google = popup.querySelector<HTMLInputElement>('input[value="goo"]');
+    if (!google) throw new Error('Нет последней подложки');
+    google.value = 'ofm';
+    google
+      .closest('label')
+      ?.insertAdjacentHTML(
+        'afterend',
+        '<h4 data-i18n="layers.filters.header"></h4><input class="baselayer-filter" type="range">',
+      );
+    const radio = popup.querySelector<HTMLInputElement>(`input[value="${stock}"]`);
+    if (radio) radio.checked = true;
+    document.body.append(popup);
+    return { vector, raster, regions, popup };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('svp_mapTileLayerUrl', 'https://tiles.example.com/{z}/{x}/{y}.png');
+    mockOlWithXyz();
+  });
+
+  afterEach(async () => {
+    await mapTileLayers.disable();
+    delete window.ol;
+    document.querySelector('.layers-config')?.remove();
+    localStorage.clear();
+  });
+
+  test('предлагает оба варианта и адрес между подложками и фильтрами', async () => {
+    const { popup, raster, vector } = prepareMap('ofm');
+    localStorage.removeItem('svp_mapTileLayerUrl');
+    await mapTileLayers.init();
+    await mapTileLayers.enable();
+    const radios = popup.querySelectorAll<HTMLInputElement>('input[name="baselayer"]');
+    expect(Array.from(radios, (radio) => radio.value)).toEqual([
+      'nil',
+      'osm',
+      'cdb',
+      'ofm',
+      'svp-custom',
+      'svp-custom-dark',
+    ]);
+    expect(radios[4].disabled).toBe(true);
+    expect(radios[5].disabled).toBe(true);
+    expect(
+      popup.querySelector('.svp-tile-url-entry + [data-i18n="layers.filters.header"]'),
+    ).not.toBeNull();
+    expect(vector.getVisible()).toBe(true);
+    expect(raster.getVisible()).toBe(false);
+  });
+
+  test.each(['svp-custom', 'svp-custom-dark'])(
+    'сохранённые %s не меняют регионы и переживают смену темы',
+    async (variant) => {
+      const { popup, raster, vector, regions } = prepareMap('cdb');
+      const original = raster.getSource();
+      const regionsSource = regions.getSource();
+      localStorage.setItem('svp_mapTileLayer', variant);
+      await mapTileLayers.enable();
+      expect(regions.getSource()).toBe(regionsSource);
+      expect(raster.getSource()).not.toBe(original);
+      expect(popup.querySelector<HTMLInputElement>('input[name="baselayer"]:checked')?.value).toBe(
+        variant,
+      );
+      const custom = raster.getSource();
+      vector.setVisible(true);
+      raster.setVisible(false);
+      expect(vector.getVisible()).toBe(false);
+      expect(raster.getVisible()).toBe(true);
+      expect(raster.getSource()).toBe(custom);
+      const filter = tileFilterRule().style.getPropertyValue('filter');
+      for (const variable of ['--bfbrgt', '--bfcntr', '--bfstrn', '--bfhuer']) {
+        expect(filter).toContain(variable);
+      }
+      expect(filter.match(/invert\(1\)/g) ?? []).toHaveLength(
+        variant === 'svp-custom-dark' ? 1 : 0,
+      );
+      await mapTileLayers.disable();
+      expect(vector.getVisible()).toBe(true);
+      expect(raster.getVisible()).toBe(false);
+      expect(raster.getSource()).toBe(original);
+      expect(popup.querySelector<HTMLInputElement>('input[value="cdb"]')?.checked).toBe(true);
+      await mapTileLayers.enable();
+      expect(raster.getVisible()).toBe(true);
+      expect(vector.getVisible()).toBe(false);
+      expect(regions.getSource()).toBe(regionsSource);
+    },
+  );
+
+  test.each(['osm', 'nil', 'cdb', 'ofm'])(
+    'возвращает штатную карту %s после своих тайлов',
+    async (stock) => {
+      const { popup, raster, vector, regions } = prepareMap('osm');
+      const isVector = stock === 'ofm' || stock === 'cdb';
+      const source = makeFakeSource();
+      const radio = popup.querySelector<HTMLInputElement>(`input[value="${stock}"]`);
+      if (!radio) throw new Error('Нет игровой подложки');
+      radio.addEventListener('change', () => {
+        vector.setVisible(isVector);
+        if (!isVector) raster.setSource(source);
+        raster.setVisible(!isVector);
+      });
+      await mapTileLayers.enable();
+      popup.querySelector<HTMLInputElement>('input[value="svp-custom-dark"]')?.click();
+      expect(raster.getVisible()).toBe(true);
+      expect(vector.getVisible()).toBe(false);
+      expect(localStorage.getItem('svp_mapTileLayer')).toBe('svp-custom-dark');
+      radio.click();
+      expect(raster.getVisible()).toBe(!isVector);
+      expect(vector.getVisible()).toBe(isVector);
+      if (!isVector) expect(raster.getSource()).toBe(source);
+      expect(regions.setSource).not.toHaveBeenCalled();
+      expect(document.getElementById('svp-mapTileLayersFilter')).toBeNull();
+      expect(localStorage.getItem('svp_mapTileLayer')).toBeNull();
+    },
+  );
+
+  test('выключение восстанавливает собственные и унаследованные методы слоёв', async () => {
+    const { raster, vector } = prepareMap('ofm');
+    const visibility = Object.getOwnPropertyDescriptor(raster, 'setVisible');
+    const source = Object.getOwnPropertyDescriptor(raster, 'setSource');
+    const prototype = { setVisible: vector.setVisible };
+    Object.setPrototypeOf(vector, prototype);
+    Reflect.deleteProperty(vector, 'setVisible');
+    localStorage.setItem('svp_mapTileLayer', 'svp-custom');
+    await mapTileLayers.enable();
+    expect(raster.getVisible()).toBe(true);
+    await mapTileLayers.disable();
+    expect(Object.getOwnPropertyDescriptor(raster, 'setVisible')).toEqual(visibility);
+    expect(Object.getOwnPropertyDescriptor(raster, 'setSource')).toEqual(source);
+    expect(Object.getOwnPropertyDescriptor(vector, 'setVisible')).toBeUndefined();
+    expect(vector.setVisible).toBe(prototype.setVisible);
+  });
+
+  test('без подложки пропускает все игровые слои с setSource', async () => {
+    const layers = ['regions', 'lines', 'points', 'player'].map((name) => makeTileLayer(name));
+    const sources = layers.map((layer) => layer.getSource());
+    mockGetOlMap.mockResolvedValue(makeMap(layers));
+    localStorage.setItem('svp_mapTileLayer', 'svp-custom');
+    await mapTileLayers.enable();
+    layers.forEach((layer, index) => {
+      expect(layer.getSource()).toBe(sources[index]);
+    });
+  });
+});
 
 describe('mapTileLayers enable/disable', () => {
   let tileLayer: ReturnType<typeof makeTileLayer>;
