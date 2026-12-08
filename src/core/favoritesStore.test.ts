@@ -173,8 +173,13 @@ describe('favoritesStore', () => {
     });
   });
 
-  test('явная тёмная тема на базе CartoDB: сид mapFilters не инвертирует подложку', async () => {
-    localStorage.setItem('settings', JSON.stringify({ theme: 'dark', base: 'cdb' }));
+  test.each([
+    { name: 'база CartoDB', base: 'cdb' },
+    { name: 'база OpenFreeMap', base: 'ofm' },
+    { name: 'поле base отсутствует', base: undefined },
+    { name: 'поле base пустое', base: '' },
+  ])('тёмная тема, $name: mapFilters сохраняет тёмную подложку', async ({ base }) => {
+    localStorage.setItem('settings', JSON.stringify({ theme: 'dark', base }));
 
     await loadFavorites();
 
@@ -196,6 +201,19 @@ describe('favoritesStore', () => {
       grayscale: 1,
       brightness: 0.75,
     });
+  });
+
+  test('повторное открытие существующей базы сохраняет её mapFilters', async () => {
+    localStorage.setItem('settings', JSON.stringify({ theme: 'dark', base: 'osm' }));
+    await loadFavorites();
+    const initialFilters = await readCuiMapFilters();
+    expect(initialFilters).toMatchObject({ invert: 1 });
+
+    resetForTests();
+    localStorage.setItem('settings', JSON.stringify({ theme: 'light', base: 'ofm' }));
+    await loadFavorites();
+
+    expect(await readCuiMapFilters()).toEqual(initialFilters);
   });
 
   test('loadFavorites читает существующие записи в memory cache', async () => {
