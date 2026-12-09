@@ -91,8 +91,19 @@ describe('inventoryTypes', () => {
       expect(isInventoryReference({ ...validReference, f: 1.5 })).toBe(false);
     });
 
+    it('returns true when f is null (SBG 0.7.2 unmarked stack)', () => {
+      expect(isInventoryReference({ ...validReference, f: null })).toBe(true);
+    });
+
     it('returns false when f is a string', () => {
+      expect(isInventoryReference({ ...validReference, f: '0' })).toBe(false);
       expect(isInventoryReference({ ...validReference, f: '1' })).toBe(false);
+    });
+
+    it('returns false when f is a boolean or object', () => {
+      expect(isInventoryReference({ ...validReference, f: false })).toBe(false);
+      expect(isInventoryReference({ ...validReference, f: true })).toBe(false);
+      expect(isInventoryReference({ ...validReference, f: {} })).toBe(false);
     });
   });
 
@@ -124,6 +135,17 @@ describe('inventoryTypes', () => {
     it('returns false for null', () => {
       expect(isInventoryReferenceFull(null)).toBe(false);
     });
+
+    it('returns true when f is null', () => {
+      expect(isInventoryReferenceFull({ ...validReferenceFull, f: null })).toBe(true);
+    });
+
+    it('returns false for invalid f values', () => {
+      expect(isInventoryReferenceFull({ ...validReferenceFull, f: '0' })).toBe(false);
+      expect(isInventoryReferenceFull({ ...validReferenceFull, f: false })).toBe(false);
+      expect(isInventoryReferenceFull({ ...validReferenceFull, f: 1.5 })).toBe(false);
+      expect(isInventoryReferenceFull({ ...validReferenceFull, f: NaN })).toBe(false);
+    });
   });
 
   describe('isInventoryBroom', () => {
@@ -150,6 +172,14 @@ describe('inventoryTypes', () => {
 
     it('returns false for empty object', () => {
       expect(isInventoryItem({})).toBe(false);
+    });
+
+    it('returns true for reference with f: null and rejects invalid f values', () => {
+      expect(isInventoryItem({ ...validReference, f: null })).toBe(true);
+      expect(isInventoryItem({ ...validReference, f: '0' })).toBe(false);
+      expect(isInventoryItem({ ...validReference, f: false })).toBe(false);
+      expect(isInventoryItem({ ...validReference, f: 1.5 })).toBe(false);
+      expect(isInventoryItem({ ...validReference, f: NaN })).toBe(false);
     });
   });
 });

@@ -6,7 +6,8 @@ import {
   isProtectionFlagSupportAvailable,
   readInventoryCache,
 } from '../../core/inventoryCache';
-import { isInventoryItem, isInventoryReference } from '../../core/inventoryTypes';
+import { isInventoryReference } from '../../core/inventoryTypes';
+import { isRecord } from '../../core/isRecord';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
 export interface IDeleteResult {
@@ -206,19 +207,32 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
     return;
   }
 
-  // Фильтруем валидные предметы через тайпгард - даёт типизированный массив
-  // без cast'а. Потенциально не-IInventoryItem записи (которых в реальном
-  // кэше игры быть не должно) дропаются здесь же; прежняя реализация дропала
-  // их позже, через item.a > 0 на undefined - результат тот же, путь чище.
-  const items = parsed.filter(isInventoryItem);
-
+  const deletedByGuid = new Map<string, number>();
   for (const entry of deletions) {
-    const cached = items.find((item) => item.g === entry.guid);
-    if (cached) {
-      cached.a -= entry.amount;
+    deletedByGuid.set(entry.guid, (deletedByGuid.get(entry.guid) ?? 0) + entry.amount);
+  }
+
+  /*
+   * Не фильтруем кэш через isInventoryItem: игра добавляет новые типы предметов
+   * (например, t=5/6/7), и отсев неизвестных записей стирает их из локального
+   * кэша до следующего полного обновления инвентаря.
+   */
+  const remaining: unknown[] = [];
+  for (const item of parsed) {
+    if (!isRecord(item) || typeof item.g !== 'string' || typeof item.a !== 'number') {
+      remaining.push(item);
+      continue;
+    }
+    const deletedAmount = deletedByGuid.get(item.g);
+    if (deletedAmount === undefined) {
+      remaining.push(item);
+      continue;
+    }
+    const nextAmount = item.a - deletedAmount;
+    if (nextAmount > 0) {
+      remaining.push({ ...item, a: nextAmount });
     }
   }
 
-  const remaining = items.filter((item) => item.a > 0);
   localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
 }

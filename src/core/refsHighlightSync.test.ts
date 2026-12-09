@@ -85,7 +85,9 @@ function makeMap(layers: IOlLayer[]): IOlMap {
   };
 }
 
-function setInventory(items: { g: string; t: number; l: string; a: number; f?: number }[]): void {
+function setInventory(
+  items: { g: string; t: number; l: string; a: number; f?: number | null }[],
+): void {
   localStorage.setItem('inventory-cache', JSON.stringify(items));
 }
 
@@ -238,6 +240,22 @@ describe('syncRefsCountForPoints', () => {
     await syncRefsCountForPoints(['point-a']);
 
     expect(feature._changedCalls).toBe(0);
+  });
+
+  test('SBG 0.7.2: учитывает ключи с f: null при синхронизации highlight["7"]', async () => {
+    const highlight: Record<string, unknown> = { '7': 2 };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([
+      { g: 's1', t: 3, l: 'point-a', a: 4, f: null },
+      { g: 's2', t: 3, l: 'point-a', a: 3, f: 2 },
+    ]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(7);
+    expect(feature._changedCalls).toBe(1);
   });
 
   test('строковое highlight["7"] = "2" при пустом кэше перезаписывается в число 0', async () => {
