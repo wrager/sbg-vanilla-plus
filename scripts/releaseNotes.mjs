@@ -4,11 +4,15 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { removeReleaseHeadingDate } from './releaseHeading.mjs';
+import {
+  NOTES_START,
+  NOTES_END,
+  draftDigest,
+  refreshReleaseDescription,
+  releaseSource,
+} from './releaseHeading.mjs';
 
-export const COMMENT_MARKER = '<!-- release-notes:v1 -->';
-export const NOTES_START = '<!-- release-notes:start -->';
-export const NOTES_END = '<!-- release-notes:end -->';
+export { NOTES_START, NOTES_END };
 export const RELEASE_BRANCH = 'release-please--branches--main--components--sbg-vanilla-plus';
 export const SNAPSHOT_PATH = '.release-notes.json';
 export const NOTES_PATH = 'RELEASE_NOTES.md';
@@ -38,17 +42,6 @@ export function fingerprint(tree) {
     .map(({ path, mode, type, sha }) => ({ path, mode, type, sha }))
     .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
   return digest(JSON.stringify(entries));
-}
-
-export function selectComment(comments) {
-  const candidates = comments.filter(
-    (comment) =>
-      comment.body?.startsWith(COMMENT_MARKER) &&
-      (comment.user?.login === 'github-actions[bot]' ||
-        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association)),
-  );
-  assert.ok(candidates.length <= 1, 'Multiple trusted release notes comments');
-  return candidates[0];
 }
 
 export function assertReleasePr(pull, repository, { merged = false } = {}) {
@@ -124,10 +117,6 @@ export class ReleaseNotes {
     return pulls[0];
   }
 
-  async comment(pull) {
-    return selectComment(await this.pages(`/issues/${pull.number}/comments`));
-  }
-
   async file(path, ref, { allowNotFound = false } = {}) {
     const file = await this.request(
       `/contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`,
@@ -151,16 +140,6 @@ export class ReleaseNotes {
     );
     const tree = await this.request(`/git/trees/${pull.head.sha}?recursive=1`);
     return { pull, notes, version, contentSha256: fingerprint(tree) };
-  }
-
-  async ensure(pull, template) {
-    const existing = await this.comment(pull);
-    if (existing) return existing;
-    assert.ok(template.startsWith(COMMENT_MARKER), 'Invalid comment template');
-    return this.request(`/issues/${pull.number}/comments`, {
-      method: 'POST',
-      body: { body: template },
-    });
   }
 
   snapshot(state, contentSha256 = state.contentSha256) {
@@ -373,21 +352,17 @@ export async function main(args, environment = process.env) {
     token: environment.GH_TOKEN || environment.GITHUB_TOKEN,
   });
   if (command === 'publish-check') return client.publishCheck(argument || environment.GITHUB_SHA);
+  if (command === 'release-source') {
+    const { sha, skip, previous } = await releaseSource(client);
+    appendFileSync(environment.GITHUB_OUTPUT, `sha=${sha}\nskip=${skip}\nprevious=${previous}\n`);
+    return;
+  }
   const event = environment.GITHUB_EVENT_PATH
     ? JSON.parse(readFileSync(environment.GITHUB_EVENT_PATH, 'utf8'))
     : {};
-  const number = argument ? Number(argument) : event.pull_request?.number || event.issue?.number;
-  if (command === 'event' && event.issue && !event.issue.pull_request) return;
-  if (command === 'event' && !event.issue && !isReleaseBranch(event.pull_request, repository))
-    return;
-  let pull;
-  if (command === 'event' && event.issue) {
-    pull = await client.request(`/pulls/${number}`);
-    if (!isReleaseBranch(pull, repository) || pull.state !== 'open') return;
-    assertReleasePr(pull, repository);
-  } else {
-    pull = await client.find(number, command === 'ensure');
-  }
+  const number = argument ? Number(argument) : event.pull_request?.number;
+  if (command === 'event' && !isReleaseBranch(event.pull_request, repository)) return;
+  let pull = await client.find(number, command === 'ensure');
   if (!pull) {
     console.log('No open release PR');
     return;
@@ -405,12 +380,12 @@ export async function main(args, environment = process.env) {
     return;
   }
   if (command === 'ensure') {
-    pull = await removeReleaseHeadingDate(client, pull);
-    const comment = await client.ensure(
-      pull,
-      readFileSync('.github/RELEASE_NOTES_TEMPLATE.md', 'utf8'),
-    );
-    console.log(comment.html_url);
+    const generated =
+      environment.RELEASE_GENERATED_PR && JSON.parse(environment.RELEASE_GENERATED_PR);
+    const draft = generated
+      ? { digest: draftDigest(generated), previous: false }
+      : { digest: environment.RELEASE_PRIOR_DRAFT, previous: true };
+    pull = await refreshReleaseDescription(client, pull, environment.RELEASE_SOURCE_SHA, draft);
     await client.status(pull);
     return;
   }
@@ -447,7 +422,6 @@ export async function main(args, environment = process.env) {
     return;
   }
   assert.equal(command, 'inspect', 'Unknown release notes command');
-  const comment = await client.comment(pull);
   console.log(
     JSON.stringify(
       {
@@ -455,7 +429,6 @@ export async function main(args, environment = process.env) {
         number: pull.number,
         head: pull.head.sha,
         base: pull.base.sha,
-        comment: comment?.html_url || null,
       },
       null,
       2,

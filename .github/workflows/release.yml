@@ -23,6 +23,17 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 26
+      - name: Check whether the release range changed
+        id: source
+        run: node scripts/releaseNotes.mjs release-source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
@@ -30,16 +41,14 @@ jobs:
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 26
-      - name: Ensure release notes draft
+          skip-github-pull-request: ${{ steps.source.outputs.skip }}
+      - name: Refresh release PR
         run: node scripts/releaseNotes.mjs ensure
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          RELEASE_GENERATED_PR: ${{ steps.release.outputs.pr }}
+          RELEASE_PRIOR_DRAFT: ${{ steps.source.outputs.previous }}
 
   publish:
     needs: release-please
