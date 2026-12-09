@@ -5,6 +5,8 @@ import { readFileSync, writeFileSync, appendFileSync, readdirSync } from 'node:f
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { removeReleaseHeadingDate } from './releaseHeading.mjs';
+
 export const COMMENT_MARKER = '<!-- release-notes:v1 -->';
 export const NOTES_START = '<!-- release-notes:start -->';
 export const NOTES_END = '<!-- release-notes:end -->';
@@ -355,6 +357,7 @@ export async function main(args, environment = process.env) {
     return;
   }
   if (command === 'ensure') {
+    pull = await removeReleaseHeadingDate(client, pull);
     const comment = await client.ensure(
       pull,
       readFileSync('.github/RELEASE_NOTES_TEMPLATE.md', 'utf8'),
