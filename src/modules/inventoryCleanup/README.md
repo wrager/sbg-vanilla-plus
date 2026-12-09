@@ -10,7 +10,7 @@
 
 ### Когда срабатывает
 
-Очистка запускается **после завершения изучения точки** — когда сервер ответил на запрос и игра обновила инвентарь. Срабатывает для всех трёх кнопок изучения: обычное изучение, изучение без ключа и изучение только ключа. Если кнопка неактивна (точка вне зоны действия, кулдаун) — очистка **не** срабатывает. При простановке (Deploy) очистка также **не** срабатывает.
+Очистка запускается **после успешного изучения точки** - когда сервер ответил на запрос и игра обновила инвентарь. Срабатывает для всех трёх вариантов изучения: обычное, без ключа и только ключ. При ошибке сети или отказе сервера очистка **не** срабатывает. При простановке (Deploy), рисовании (Draw) и открытии инвентаря очистка также **не** срабатывает.
 
 ### Условие запуска
 
@@ -75,8 +75,8 @@
 
 ### Алгоритм (fast mode)
 
-1. Клик по кнопке discover → флаг `discoverPending`
-2. Перехватчик `localStorage.setItem` ждёт записи в `inventory-cache`
+1. Перехватчик `window.fetch` отслеживает успешный ответ `POST /api/discover` (`response.ok`), ставит флаг `discoverPending` со страховочным таймером и асинхронно проверяет клон тела на наличие поля `error` (при ошибке или сбое парсинга ожидание немедленно снимается)
+2. Перехватчик `localStorage.setItem` ждёт записи в `inventory-cache` при активном `discoverPending`, синхронно сбрасывает ожидание и ставит `runCleanup` в микротаску
 3. Проверка: `inventoryLimit - currentCount < minFreeSlots`
 4. `calculateDeletions`: группировка по уровню/точке, определение излишка, FIFO
 5. Ключи проходят guard: mode=fast, limit != -1, `isProtectionFlagSupportAvailable` (у всех реф-стопок есть поле `f`, включая `f: null`; отсутствие `f` и mix-кэш блокируют); заблокированные и избранные точки (бит 0b10 lock или 0b01 favorite) исключены из расчёта; если активен `favoritesMigration` и legacy IDB непуст - режим ключей принудительно `off`
@@ -95,16 +95,16 @@
 
 ### Файловая структура
 
-| Файл                    | Назначение                                                                                 |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| `inventoryCleanup.ts`   | Модуль: lifecycle, перехват кликов, оркестрация fast mode                                  |
-| `cleanupCalculator.ts`  | Чистые функции: shouldRunCleanup, calculateDeletions, formatDeletionSummary                |
-| `cleanupSettings.ts`    | Настройки: load/save, type guards, миграция v1→v2                                          |
-| `cleanupSettingsUi.ts`  | UI настроек: панель, кнопка «Настроить»                                                    |
-| `inventoryApi.ts`       | HTTP DELETE, финальный guard, обновление кеша                                              |
-| `inventoryParser.ts`    | Парсинг inventory-cache из localStorage                                                    |
-| `slowRefsDelete.ts`     | Slow mode: кнопка, fetchPointTeam, calculateSlowDeletions                                  |
-| `nativeGarbageGuard.ts` | Принудительное отключение нативного «Сборщика мусора» SBG 0.6.1 (POST /api/settings + DOM) |
-| `styles.css`            | Стили панели настроек, прогресс-бара slow mode                                             |
+| Файл                    | Назначение                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `inventoryCleanup.ts`   | Модуль: lifecycle, перехват `POST /api/discover` и `localStorage.setItem`, оркестрация fast mode |
+| `cleanupCalculator.ts`  | Чистые функции: shouldRunCleanup, calculateDeletions, formatDeletionSummary                      |
+| `cleanupSettings.ts`    | Настройки: load/save, type guards, миграция v1→v2                                                |
+| `cleanupSettingsUi.ts`  | UI настроек: панель, кнопка «Настроить»                                                          |
+| `inventoryApi.ts`       | HTTP DELETE, финальный guard, обновление кеша                                                    |
+| `inventoryParser.ts`    | Парсинг inventory-cache из localStorage                                                          |
+| `slowRefsDelete.ts`     | Slow mode: кнопка, fetchPointTeam, calculateSlowDeletions                                        |
+| `nativeGarbageGuard.ts` | Принудительное отключение нативного «Сборщика мусора» SBG 0.6.1 (POST /api/settings + DOM)       |
+| `styles.css`            | Стили панели настроек, прогресс-бара slow mode                                                   |
 
 🤖 Generated with Gemini 4 Neon
