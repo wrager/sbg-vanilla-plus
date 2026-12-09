@@ -5,25 +5,24 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  COMMENT_MARKER,
   NOTES_START,
   NOTES_END,
   RELEASE_BRANCH,
   ReleaseNotes,
   extractNotes,
-  selectComment,
   fingerprint,
   assertReleasePr,
   renderLocal,
   digest,
+  main,
 } from './releaseNotes.mjs';
 import { prepareRelease, runCommands } from './prepareRelease.mjs';
 
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const repository = 'wrager/example';
-const body = `${COMMENT_MARKER}\n${NOTES_START}\n## Исправления\n\n- Исправлена читаемость панели.\n${NOTES_END}\nПодтверждено пользователем.`;
-const description = `Release Please\n---\n\n## [1.3.0]\n\n${body.replace(COMMENT_MARKER, '').trim()}\n\n---\nRelease Please footer`;
+const body = `${NOTES_START}\n## Исправления\n\n- Исправлена читаемость панели.\n${NOTES_END}\nПодтверждено пользователем.`;
+const description = `Release Please\n---\n\n## [1.3.0]\n\n${body}\n\n---\nRelease Please footer`;
 const pull = {
   number: 60,
   body: description,
@@ -34,20 +33,48 @@ const pull = {
   base: { ref: 'main', sha: base },
   head: { ref: RELEASE_BRANCH, sha: head, repo: { full_name: repository } },
 };
-const comment = { id: 123, body, author_association: 'OWNER', user: { login: 'wrager' } };
 const tree = {
   truncated: false,
   tree: [{ path: 'src/entry.ts', mode: '100644', type: 'blob', sha: head }],
 };
 const state = {
   pull,
-  comment,
   notes: extractNotes(body),
   version: '1.3.0',
   contentSha256: fingerprint(tree),
 };
 const text = `# v1.3.0\n\n${state.notes}\n`;
 const client = () => new ReleaseNotes(repository);
+
+test('ошибка Prepare release публикуется только на проверенном коммите PR', async (t) => {
+  const statuses = [];
+  let current = pull;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/pulls/60')) return Response.json(current);
+    assert.equal(path, `/repos/${repository}/statuses/${head}`);
+    statuses.push(JSON.parse(options.body));
+    return Response.json({});
+  });
+  const environment = {
+    GITHUB_REPOSITORY: repository,
+    GITHUB_RUN_ID: '123',
+    RELEASE_HEAD: head,
+    GH_TOKEN: 'fixture',
+  };
+  await main(['preparation-failed', '60'], environment);
+  assert.deepEqual(statuses, [
+    {
+      context: 'check',
+      state: 'failure',
+      description: 'Release preparation failed',
+      target_url: `https://github.com/${repository}/actions/runs/123`,
+    },
+  ]);
+  current = { ...pull, head: { ...pull.head, sha: 'c'.repeat(40) } };
+  await main(['preparation-failed', '60'], environment);
+  assert.equal(statuses.length, 1);
+});
 
 test('preparation launches npm scripts from a directory with spaces', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'release npm '));
@@ -103,16 +130,6 @@ for (const invalid of [
 
 test('rejects notes with no visible text', () => {
   assert.throws(() => extractNotes(body.replace(state.notes, '<!-- evidence only -->')), /empty/);
-});
-test('uses one trusted comment and ignores impersonation', () => {
-  assert.equal(selectComment([{ ...comment, author_association: 'NONE' }, comment]), comment);
-  assert.equal(
-    selectComment([
-      { ...comment, author_association: 'NONE', user: { login: 'github-actions[bot]' } },
-    ]).id,
-    123,
-  );
-  assert.throws(() => selectComment([comment, comment]), /Multiple/);
 });
 test('rendering outputs are excluded from the source fingerprint', () => {
   assert.equal(
@@ -196,26 +213,29 @@ function apiFixture(routes) {
       const route = routes[path];
       assert.ok(route, `Unexpected request ${path}`);
       const result = typeof route === 'function' ? route(options) : route;
+      if (result instanceof Response) return result;
       return { ok: true, status: 200, json: async () => result };
     },
   });
   return { api, requests };
 }
 
-function releaseStateRoutes() {
-  const encodedFile = (content) => ({
+function encodedFile(content) {
+  return {
     type: 'file',
     encoding: 'base64',
     content: Buffer.from(content).toString('base64'),
-  });
+  };
+}
+
+function releaseStateRoutes() {
   return {
-    '/issues/60/comments?per_page=100&page=1': [comment],
     [`/contents/.release-please-manifest.json?ref=${head}`]: encodedFile('{".":"1.3.0"}'),
     [`/git/trees/${head}?recursive=1`]: tree,
   };
 }
 
-test('reads final notes from the release PR description instead of the draft comment', async () => {
+test('reads final notes from the release PR description', async () => {
   const finalDescription = description.replace(
     'Исправлена читаемость панели.',
     'Добавлен ручной текст.',
@@ -226,36 +246,26 @@ test('reads final notes from the release PR description instead of the draft com
   assert.ok(requests.every((request) => !request.path.startsWith('/issues/')));
 });
 
-test('final notes remain usable when the draft comment is missing or incomplete', async () => {
-  for (const comments of [[], [{ ...comment, body: `${COMMENT_MARKER}\nTODO: черновик` }]]) {
-    const routes = releaseStateRoutes();
-    routes['/issues/60/comments?per_page=100&page=1'] = comments;
-    const { api } = apiFixture(routes);
-    assert.equal((await api.state(pull)).notes, state.notes);
-  }
-});
-
 for (const finalDescription of [
   'Release Please\n---\n\n## [1.3.0]\n\nAutomatic notes\n\n---\nFooter',
   description.replace(state.notes, ''),
   description.replace(state.notes, 'TODO: редактируется пользователем'),
   description.replace(NOTES_START, `${NOTES_START}\n${NOTES_START}`),
 ]) {
-  test(`draft notes cannot replace an incomplete final description ${finalDescription.length}`, async () => {
+  test(`rejects incomplete release PR descriptions ${finalDescription.length}`, async () => {
     const { api } = apiFixture(releaseStateRoutes());
     await assert.rejects(api.state({ ...pull, body: finalDescription }));
   });
 }
 
-test('draft edits and evidence outside final notes do not invalidate preparation', () => {
+test('edits outside final notes do not invalidate preparation', () => {
   const prepared = client().snapshot(state);
   const changed = structuredClone(state);
-  changed.comment.body += '\nИзменён черновик.';
   changed.pull.body += '\nДополнительное подтверждение.';
   assert.doesNotThrow(() => client().validate(prepared, changed, text));
 });
 
-test('editing final notes invalidates preparation even when the draft is unchanged', () => {
+test('editing final notes invalidates preparation', () => {
   const prepared = client().snapshot(state);
   const changed = { ...state, notes: `${state.notes}\n- Новый пункт.` };
   assert.throws(() => client().validate(prepared, changed, text), /notes.*changed/i);
@@ -265,18 +275,47 @@ test('preparation from the comment-based process requires regeneration', () => {
   const prepared = {
     ...client().snapshot(state),
     schema: 1,
-    commentId: comment.id,
+    commentId: 123,
     commentSha256: digest(body),
   };
   assert.throws(() => client().validate(prepared, state, text), /schema/);
 });
 
-test('inspection discovers the release PR without writes', async () => {
+test('inspection returns the release PR and its revisions with a single read', async (t) => {
+  const url = `https://github.com/${repository}/pull/${pull.number}`;
   const { api, requests } = apiFixture({
-    '/pulls?state=open&base=main&per_page=100&page=1': [pull],
+    '/pulls?state=open&base=main&per_page=100&page=1': [{ ...pull, html_url: url }],
   });
-  assert.equal((await api.find()).number, 60);
-  assert.ok(requests.every((request) => request.method === 'GET'));
+  t.mock.method(globalThis, 'fetch', api.fetcher);
+  const log = t.mock.method(console, 'log', () => {});
+  await main(['inspect'], { GITHUB_REPOSITORY: repository });
+  assert.deepEqual(JSON.parse(log.mock.calls[0].arguments[0]), {
+    url,
+    number: pull.number,
+    head,
+    base,
+  });
+  assert.deepEqual(
+    requests.map(({ method }) => method),
+    ['GET'],
+  );
+});
+
+test('release updates post readiness without writing a draft comment', async (t) => {
+  const { api, requests } = apiFixture({
+    '/pulls/60': pull,
+    [`/contents/.release-notes.json?ref=${head}`]: missingFile,
+    [`/contents/.release-notes.json?ref=${base}`]: missingFile,
+    [`/statuses/${head}`]: {},
+  });
+  t.mock.method(globalThis, 'fetch', api.fetcher);
+  await main(['ensure', '60'], { GITHUB_REPOSITORY: repository, GH_TOKEN: 'fixture' });
+  const writes = requests.filter(({ method }) => method !== 'GET');
+  assert.deepEqual(
+    writes.map(({ path }) => path),
+    [`/statuses/${head}`],
+  );
+  assert.equal(JSON.parse(writes[0].body).state, 'pending');
 });
 
 for (const [selection, number] of [
@@ -294,7 +333,10 @@ for (const [selection, number] of [
       },
     };
     const { api, requests } = apiFixture({
-      '/pulls?state=open&base=main&per_page=100&page=1': [releasePull],
+      '/pulls?state=open&base=main&per_page=100&page=1': Array(100).fill({
+        head: { ref: 'feature' },
+      }),
+      '/pulls?state=open&base=main&per_page=100&page=2': [releasePull],
       '/pulls/69': releasePull,
     });
     assert.equal(await api.find(number), releasePull);
@@ -306,37 +348,6 @@ test('does not create a replacement PR when none exists', async () => {
   await assert.rejects(api.find(), /exactly one/);
   assert.equal(await api.find(undefined, true), undefined);
   assert.ok(requests.every((request) => request.method === 'GET'));
-});
-test('reads every comments page before selecting the canonical comment', async () => {
-  const { api } = apiFixture({
-    '/issues/60/comments?per_page=100&page=1': Array.from({ length: 100 }, () => ({
-      body: 'preview',
-    })),
-    '/issues/60/comments?per_page=100&page=2': [comment],
-  });
-  assert.equal((await api.comment(pull)).id, 123);
-});
-test('bot updates preserve the existing manual comment', async () => {
-  const { api, requests } = apiFixture({ '/issues/60/comments?per_page=100&page=1': [comment] });
-  assert.equal((await api.ensure(pull, `${COMMENT_MARKER}\nnew template`)).body, body);
-  assert.ok(requests.every((request) => request.method === 'GET'));
-});
-test('creates a comment exactly once, without altering the PR description', async () => {
-  const comments = [];
-  const { api, requests } = apiFixture({
-    '/issues/60/comments?per_page=100&page=1': () => comments,
-    '/issues/60/comments': (options) => {
-      comments.push({ ...comment, body: JSON.parse(options.body).body });
-      return comments[0];
-    },
-  });
-  await api.ensure(pull, body);
-  await api.ensure(pull, body);
-  assert.equal(requests.filter((request) => request.method === 'POST').length, 1);
-  assert.equal(
-    requests.find((request) => request.method === 'POST').headers['Content-Type'],
-    'application/json',
-  );
 });
 test('API errors are reported without exposing response bodies or tokens', async () => {
   const api = new ReleaseNotes(repository, {
@@ -350,7 +361,7 @@ test('API errors are reported without exposing response bodies or tokens', async
 });
 test('writes require authorization', async () => {
   await assert.rejects(
-    client().request('/issues/60/comments', { method: 'POST', body: { body } }),
+    client().request('/pulls/60', { method: 'PATCH', body: { body: description } }),
     /token/,
   );
 });
@@ -416,7 +427,6 @@ test('publish checks the merged SHA, squash parent and live final notes', async 
       JSON.stringify(client().snapshot(state)),
     ),
     '/pulls/60': mergedPull,
-    '/issues/60/comments?per_page=100&page=1': [comment],
     [`/contents/.release-please-manifest.json?ref=${mergedSha}`]: file('{".":"1.3.0"}'),
     [`/git/trees/${mergedSha}?recursive=1`]: tree,
     [`/contents/RELEASE_NOTES.md?ref=${mergedSha}`]: file(text),
@@ -424,10 +434,6 @@ test('publish checks the merged SHA, squash parent and live final notes', async 
   const { api, requests } = apiFixture(routes);
   await api.publishCheck(mergedSha);
   assert.ok(requests.every((request) => request.method === 'GET'));
-  routes['/issues/60/comments?per_page=100&page=1'] = [
-    { ...comment, body: body + 'Edited evidence' },
-  ];
-  await api.publishCheck(mergedSha);
   routes['/pulls/60'] = { ...mergedPull, body: description.replace(state.notes, 'Другой текст.') };
   await assert.rejects(api.publishCheck(mergedSha), /notes changed/);
   routes['/pulls/60'] = mergedPull;
@@ -449,6 +455,134 @@ test('final notes edits set a failing required status instead of leaving a green
   assert.equal(sent.context, 'check');
   assert.equal(sent.state, 'failure');
 });
+
+const previousSnapshot = JSON.stringify({
+  ...client().snapshot(state),
+  pullRequest: pull.number - 1,
+  version: '1.2.0',
+});
+const missingFile = () => new Response(null, { status: 404 });
+for (const [scenario, current, previous, prBody, expected, reason] of [
+  ['first release with a draft description', missingFile, missingFile, 'Release Please', 'pending'],
+  ['first release with approved notes', missingFile, missingFile, description, 'pending'],
+  [
+    'unchanged preparation from the previous release',
+    encodedFile(previousSnapshot),
+    encodedFile(previousSnapshot),
+    'Release Please',
+    'pending',
+  ],
+  [
+    'removed preparation from the base branch',
+    missingFile,
+    encodedFile(previousSnapshot),
+    description,
+    'failure',
+    /removed/i,
+  ],
+  [
+    'invalid snapshot JSON',
+    encodedFile('{broken'),
+    missingFile,
+    description,
+    'failure',
+    SyntaxError,
+  ],
+  [
+    'another PR snapshot introduced in this branch',
+    encodedFile(previousSnapshot),
+    missingFile,
+    description,
+    'failure',
+    /another PR/,
+  ],
+  [
+    'prepared release',
+    encodedFile(JSON.stringify(client().snapshot(state))),
+    missingFile,
+    description,
+    'success',
+  ],
+  [
+    'notes removed after preparation',
+    encodedFile(JSON.stringify(client().snapshot(state))),
+    missingFile,
+    'Release Please',
+    'failure',
+    /notes start marker/,
+  ],
+  [
+    'changed main after preparation',
+    encodedFile(JSON.stringify({ ...client().snapshot(state), baseSha: head })),
+    missingFile,
+    description,
+    'failure',
+    /Main changed/,
+  ],
+  [
+    'denied snapshot access',
+    () => new Response(null, { status: 403 }),
+    missingFile,
+    description,
+    'failure',
+    /403/,
+  ],
+  [
+    'base lookup outage',
+    missingFile,
+    () => new Response(null, { status: 500 }),
+    description,
+    'failure',
+    /500/,
+  ],
+]) {
+  test(`release readiness: ${scenario}`, async () => {
+    const { api, requests } = apiFixture({
+      ...releaseStateRoutes(),
+      [`/contents/.release-notes.json?ref=${head}`]: current,
+      [`/contents/.release-notes.json?ref=${base}`]: previous,
+      [`/contents/RELEASE_NOTES.md?ref=${head}`]: encodedFile(text),
+      [`/statuses/${head}`]: {},
+    });
+    const updating = api.status({ ...pull, body: prBody });
+    if (reason) await assert.rejects(updating, reason);
+    else await updating;
+    const statuses = requests.filter((request) => request.method === 'POST');
+    assert.equal(statuses.length, 1);
+    const sent = JSON.parse(statuses[0].body);
+    assert.equal(sent.context, 'check');
+    assert.equal(sent.state, expected);
+    if (expected === 'pending') assert.match(sent.description, /Prepare release/);
+  });
+}
+
+test('strict release verification rejects an unprepared branch', async () => {
+  const { api } = apiFixture({
+    ...releaseStateRoutes(),
+    [`/contents/.release-notes.json?ref=${head}`]: missingFile,
+  });
+  await assert.rejects(api.check(pull), /404/);
+});
+
+for (const [scenario, event] of [
+  [
+    'a fork with a matching branch name',
+    { pull_request: { ...pull, head: { ...pull.head, repo: { full_name: 'fork/example' } } } },
+  ],
+  ['a comment on a release PR', { issue: { number: pull.number, pull_request: {} }, comment: {} }],
+]) {
+  test(`${scenario} cannot trigger release validation`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'release-event-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const eventPath = join(directory, 'event.json');
+    writeFileSync(eventPath, JSON.stringify(event));
+    const fetch = t.mock.method(globalThis, 'fetch', () =>
+      assert.fail('Unexpected GitHub request'),
+    );
+    await main(['event'], { GITHUB_REPOSITORY: repository, GITHUB_EVENT_PATH: eventPath });
+    assert.equal(fetch.mock.callCount(), 0);
+  });
+}
 
 test('apply accepts only generated files and uses a non-forced branch update', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'release-materials-'));
@@ -491,7 +625,7 @@ test('apply accepts only generated files and uses a non-forced branch update', a
   assert.equal(requests.length, count);
 });
 
-for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
+for (const response of ['fresh', 'stale', 'changed notes', 'changed base', 'missing snapshot']) {
   test(`apply validates its created commit after a ${response} PR response`, async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'release-status-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -531,11 +665,10 @@ for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
       'RELEASE_NOTES.md': text,
     };
     for (const [path, content] of Object.entries(preparedFiles)) {
-      routes[`/contents/${encodeURIComponent(path)}?ref=${newCommit}`] = {
-        type: 'file',
-        encoding: 'base64',
-        content: Buffer.from(content).toString('base64'),
-      };
+      routes[`/contents/${encodeURIComponent(path)}?ref=${newCommit}`] =
+        response === 'missing snapshot' && path === '.release-notes.json'
+          ? missingFile
+          : encodedFile(content);
     }
     const { api, requests } = apiFixture(routes);
     const fetcher = api.fetcher;
@@ -544,8 +677,8 @@ for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
         ? { ok: false, status: 404 }
         : fetcher(url, options);
     const applying = api.apply(pull, directory, ['RELEASE_NOTES.md', '.release-notes.json']);
-    const invalid = response.startsWith('changed');
-    if (invalid) await assert.rejects(applying, /Release notes changed|Main changed/);
+    const invalid = response.startsWith('changed') || response === 'missing snapshot';
+    if (invalid) await assert.rejects(applying, /Release notes changed|Main changed|404/);
     else assert.equal(await applying, newCommit);
     const statuses = requests.filter((request) => request.path.startsWith('/statuses/'));
     assert.equal(statuses.length, 1);
@@ -586,7 +719,6 @@ for (const scenario of [
   'success',
   'materials ready',
   'wrong checkout',
-  'edited draft',
   'edited notes',
   'failed checks',
 ]) {
@@ -629,12 +761,6 @@ for (const scenario of [
             ? description.replace(state.notes, 'Изменённые заметки.')
             : description,
       }),
-      '/issues/60/comments?per_page=100&page=1': () => [
-        {
-          ...comment,
-          body: scenario === 'edited draft' && commands.length ? `${body}Changed` : body,
-        },
-      ],
       [`/contents/.release-please-manifest.json?ref=${releasePull.head.sha}`]: {
         type: 'file',
         encoding: 'base64',
@@ -660,7 +786,7 @@ for (const scenario of [
       await preparing;
       assert.deepEqual(commands, ['verify', 'later']);
       assert.equal(git('show', ':materials.txt'), 'old');
-    } else if (scenario === 'success' || scenario === 'edited draft') {
+    } else if (scenario === 'success') {
       await preparing;
       assert.deepEqual(commands, ['generate', 'verify', 'later']);
       assert.equal(git('show', ':materials.txt'), 'new');
