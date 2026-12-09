@@ -118,20 +118,27 @@ async function runCleanupImpl(): Promise<void> {
     // Финальный guard: deleteInventoryItems перечитает свежий inventory-cache
     // и проверит, что все удаляемые ключи всё ещё не относятся к заблокированным
     // или избранным точкам (lock 0b10 или favorite 0b01 поля f).
-    const result = await deleteInventoryItems(deletions);
-    updateInventoryCache(deletions);
-    updatePointRefCount();
-    // Синхронизация счётчика ключей на подписи точек на карте: после удаления
-    // ключей `highlight['7']` на feature остаётся stale (как и после discover -
-    // см. refsLayerSync). Один вызов с уникальными pointGuid из
-    // удалений - агрегатно для всех затронутых точек.
-    const refPointGuids = collectRefPointGuids(deletions);
-    if (refPointGuids.length > 0) {
-      void syncRefsCountForPoints(refPointGuids);
-    }
-    if (result.total !== null && result.total >= 0) {
-      updateDomInventoryCount(result.total);
-    }
+    /*
+     * Обновляем кэш и UI по мере удаления каждой группы: при сбое следующего
+     * DELETE уже удалённые предметы не останутся в локальном кэше.
+     */
+    await deleteInventoryItems(deletions, {
+      onGroupDeleted: (deletedGroup, total) => {
+        updateInventoryCache(deletedGroup);
+        if (total >= 0) {
+          updateDomInventoryCount(total);
+        }
+        const referencePointGuids = collectRefPointGuids(deletedGroup);
+        if (referencePointGuids.length > 0) {
+          updatePointRefCount();
+          /*
+           * После удаления ключей highlight['7'] на feature остаётся устаревшим
+           * (как и после discover - см. refsLayerSync).
+           */
+          void syncRefsCountForPoints(referencePointGuids);
+        }
+      },
+    });
     showToast(`Очистка (${totalAmount}): ${summary}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';

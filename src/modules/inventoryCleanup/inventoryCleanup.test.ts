@@ -6,17 +6,21 @@ import {
   isInventoryItem,
 } from '../../core/inventoryTypes';
 import { parseInventoryCache } from './inventoryParser';
-import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
+import * as cleanupCalculatorModule from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { saveCleanupSettings, defaultCleanupSettings } from './cleanupSettings';
 import { inventoryCleanup } from './inventoryCleanup';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { registerModules } from '../../core/moduleRegistry';
+import * as refsHighlightSyncModule from '../../core/refsHighlightSync';
+import * as toastModule from '../../core/toast';
 import {
   loadFavorites,
   resetForTests as resetFavoritesStoreForTests,
   setLockMigrationDone,
 } from '../../core/favoritesStore';
+
+const { shouldRunCleanup, calculateDeletions, formatDeletionSummary } = cleanupCalculatorModule;
 
 async function seedFavoritesIdb(
   records: { guid: string; cooldown: number | null }[],
@@ -958,52 +962,6 @@ describe('inventoryCleanup module', () => {
     consoleSpy.mockRestore();
   });
 
-  test('updates DOM inventory count to "0" when inventory becomes empty', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ count: { total: 0 } }),
-    });
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(invElement.textContent).toBe('0');
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    document.querySelector('.svp-toast')?.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
   test('no cleanup when discover button is disabled', async () => {
     const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
 
@@ -1644,6 +1602,279 @@ describe('inventoryCleanup module', () => {
       localStorage.removeItem('inventory-cache');
       localStorage.removeItem('svp_inventoryCleanup');
       consoleSpy.mockRestore();
+    });
+  });
+
+  describe('обнуление инвентаря и устойчивость к частичному сбою DELETE', () => {
+    let consoleLogSpy: jest.SpyInstance;
+    let consoleErrorSpy: jest.SpyInstance;
+    let showToastSpy: jest.SpyInstance;
+    let syncRefsSpy: jest.SpyInstance;
+
+    function createInventoryDom(
+      currentCount: number,
+      limit: number,
+    ): {
+      inventoryElement: HTMLSpanElement;
+      limitElement: HTMLSpanElement;
+      discoverButton: HTMLButtonElement;
+    } {
+      const inventoryElement = document.createElement('span');
+      inventoryElement.id = 'self-info__inv';
+      inventoryElement.textContent = String(currentCount);
+      document.body.appendChild(inventoryElement);
+
+      const limitElement = document.createElement('span');
+      limitElement.id = 'self-info__inv-lim';
+      limitElement.textContent = String(limit);
+      document.body.appendChild(limitElement);
+
+      const discoverButton = document.createElement('button');
+      discoverButton.id = 'discover';
+      document.body.appendChild(discoverButton);
+
+      return { inventoryElement, limitElement, discoverButton };
+    }
+
+    function createOpenPointPopup(pointGuid: string, initialCount: number): HTMLSpanElement {
+      const popup = document.createElement('div');
+      popup.className = 'info popup';
+      popup.dataset.guid = pointGuid;
+      const referenceElement = document.createElement('span');
+      referenceElement.id = 'i-ref';
+      referenceElement.textContent = `КЛЮЧ ${initialCount}/100`;
+      referenceElement.setAttribute('data-has', initialCount > 0 ? '1' : '0');
+      popup.appendChild(referenceElement);
+      document.body.appendChild(popup);
+      return referenceElement;
+    }
+
+    function readRawInventoryCache(): unknown {
+      const raw = localStorage.getItem('inventory-cache');
+      if (raw === null) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return parsed;
+    }
+
+    beforeEach(() => {
+      consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
+      consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
+      showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      syncRefsSpy = jest
+        .spyOn(refsHighlightSyncModule, 'syncRefsCountForPoints')
+        .mockResolvedValue();
+    });
+
+    afterEach(() => {
+      void inventoryCleanup.disable();
+      registerModules([]);
+      resetFavoritesStoreForTests();
+      document.body.innerHTML = '';
+      localStorage.removeItem('inventory-cache');
+      localStorage.removeItem('svp_inventoryCleanup');
+      localStorage.removeItem('svp_lock_migration_done');
+      consoleLogSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+      showToastSpy.mockRestore();
+      syncRefsSpy.mockRestore();
+    });
+
+    test('обновляет #self-info__inv в "0" при полном опустошении инвентаря', async () => {
+      fetchMock.mockImplementation((input: string) => {
+        if (input === '/api/inventory') {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ count: { total: 0 } }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({}),
+        });
+      });
+
+      const { inventoryElement, discoverButton } = createInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      saveCleanupSettings(settings);
+      localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+      void inventoryCleanup.enable();
+      discoverButton.click();
+      simulateDiscoverResponse();
+      await flushPromises();
+
+      expect(inventoryElement.textContent).toBe('0');
+      expect(readRawInventoryCache()).toEqual([]);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (8): Co5 ×8');
+    });
+
+    test('при частичном сбое сохраняет прогресс успешной группы и оставляет неудалённые ключи в кэше', async () => {
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: string) => {
+        if (input === '/api/inventory') {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve({
+              ok: true,
+              json: () => Promise.resolve({ count: { total: 2500 } }),
+            });
+          }
+          return Promise.resolve({ ok: false, status: 429 });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({}),
+        });
+      });
+
+      const { inventoryElement, discoverButton } = createInventoryDom(2950, 3000);
+      const referenceElement = createOpenPointPopup('p1', 5);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.cores[1] = 0;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'c2', t: 1, l: 1, a: 4 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      discoverButton.click();
+      simulateDiscoverResponse();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 3 },
+        { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+      ]);
+      expect(inventoryElement.textContent).toBe('2500');
+      expect(referenceElement.textContent).toBe('КЛЮЧ 5/100');
+      expect(syncRefsSpy).not.toHaveBeenCalled();
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        '[SVP inventoryCleanup] Ошибка удаления:',
+        'HTTP 429',
+      );
+      expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
+    });
+
+    test('при частичном сбое после успешной группы ключей обновляет #i-ref и syncRefsCountForPoints', async () => {
+      const calculateSpy = jest
+        .spyOn(cleanupCalculatorModule, 'calculateDeletions')
+        .mockReturnValue([
+          { guid: 'r1', type: 3, level: null, amount: 4, pointGuid: 'p1' },
+          { guid: 'c1', type: 1, level: 5, amount: 5 },
+        ]);
+
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: string) => {
+        if (input === '/api/inventory') {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve({
+              ok: true,
+              json: () => Promise.resolve({ count: { total: 2500 } }),
+            });
+          }
+          return Promise.resolve({ ok: false, status: 429 });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({}),
+        });
+      });
+
+      try {
+        const { inventoryElement, discoverButton } = createInventoryDom(2950, 3000);
+        const referenceElement = createOpenPointPopup('p1', 5);
+        const settings = defaultCleanupSettings();
+        saveCleanupSettings(settings);
+        setLockMigrationDone();
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([
+            { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+            { g: 'c1', t: 1, l: 5, a: 8 },
+          ]),
+        );
+
+        void inventoryCleanup.enable();
+        discoverButton.click();
+        simulateDiscoverResponse();
+        await flushPromises();
+
+        expect(inventoryDeleteCalls()).toHaveLength(2);
+        expect(readRawInventoryCache()).toEqual([
+          { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+          { g: 'c1', t: 1, l: 5, a: 8 },
+        ]);
+        expect(inventoryElement.textContent).toBe('2500');
+        expect(referenceElement.textContent).toBe('КЛЮЧ 1/100');
+        expect(syncRefsSpy).toHaveBeenCalledTimes(1);
+        expect(syncRefsSpy).toHaveBeenCalledWith(['p1']);
+        expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
+      } finally {
+        calculateSpy.mockRestore();
+      }
+    });
+
+    test('при полном успехе нескольких групп вычитает каждую группу один раз и синхронизирует UI', async () => {
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: string) => {
+        if (input === '/api/inventory') {
+          inventoryCallIndex++;
+          const total = inventoryCallIndex === 1 ? 2945 : 2941;
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ count: { total } }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({}),
+        });
+      });
+
+      const { inventoryElement, discoverButton } = createInventoryDom(2950, 3000);
+      const referenceElement = createOpenPointPopup('p1', 5);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      discoverButton.click();
+      simulateDiscoverResponse();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 3 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ]);
+      expect(inventoryElement.textContent).toBe('2941');
+      expect(referenceElement.textContent).toBe('КЛЮЧ 1/100');
+      expect(syncRefsSpy).toHaveBeenCalledTimes(1);
+      expect(syncRefsSpy).toHaveBeenCalledWith(['p1']);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (9): Co5 ×5, Ref ×4');
     });
   });
 });

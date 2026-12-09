@@ -80,7 +80,7 @@
 3. Проверка: `inventoryLimit - currentCount < minFreeSlots`
 4. `calculateDeletions`: группировка по уровню/точке, определение излишка, FIFO
 5. Ключи проходят guard: mode=fast, limit≠-1, `isProtectionFlagSupportAvailable` (у ВСЕХ реф-стопок есть поле `f`; mix-кэш блокирует); заблокированные и избранные точки (бит 0b10 lock или 0b01 favorite) исключены из расчёта; если активен `favoritesMigration` и legacy IDB непуст — режим ключей принудительно `off`
-6. `deleteInventoryItems`: финальный guard с перечитыванием свежего `inventory-cache` и проверкой каждой точки на актуальные lock/favorite-биты
+6. `deleteInventoryItems`: финальный guard с перечитыванием свежего `inventory-cache` и проверкой каждой точки на актуальные lock/favorite-биты; запросы `DELETE` идут последовательно по типам предметов, локальный кэш и счётчики UI обновляются после каждой успешной группы, поэтому при сбое последующего запроса прогресс предыдущих групп сохраняется
 7. Тост с итогом
 
 ### Алгоритм (slow mode)
@@ -105,3 +105,5 @@
 | `slowRefsDelete.ts`     | Slow mode: кнопка, fetchPointTeam, calculateSlowDeletions                                  |
 | `nativeGarbageGuard.ts` | Принудительное отключение нативного «Сборщика мусора» SBG 0.6.1 (POST /api/settings + DOM) |
 | `styles.css`            | Стили панели настроек, прогресс-бара slow mode                                             |
+
+🤖 Generated with Gemini 4 Neon

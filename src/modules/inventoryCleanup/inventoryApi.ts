@@ -13,6 +13,10 @@ export interface IDeleteResult {
   total: number | null;
 }
 
+export interface IDeleteInventoryOptions {
+  onGroupDeleted?: (deletedGroup: readonly IDeletionEntry[], total: number) => void;
+}
+
 /**
  * Сервер возвращает либо `{ error: string }`, либо `{ count: { total: number } }`.
  * Парсер игнорирует посторонние поля и валидирует структуру в runtime - тип
@@ -45,15 +49,21 @@ function buildAuthHeaders(): Record<string, string> {
   };
 }
 
-function groupByType(deletions: readonly IDeletionEntry[]): Map<number, Record<string, number>> {
-  const grouped = new Map<number, Record<string, number>>();
+interface IDeletionGroup {
+  selection: Record<string, number>;
+  entries: IDeletionEntry[];
+}
+
+function groupByType(deletions: readonly IDeletionEntry[]): Map<number, IDeletionGroup> {
+  const grouped = new Map<number, IDeletionGroup>();
   for (const entry of deletions) {
-    let selection = grouped.get(entry.type);
-    if (!selection) {
-      selection = {};
-      grouped.set(entry.type, selection);
+    let group = grouped.get(entry.type);
+    if (!group) {
+      group = { selection: {}, entries: [] };
+      grouped.set(entry.type, group);
     }
-    selection[entry.guid] = (selection[entry.guid] ?? 0) + entry.amount;
+    group.selection[entry.guid] = (group.selection[entry.guid] ?? 0) + entry.amount;
+    group.entries.push(entry);
   }
   return grouped;
 }
@@ -63,6 +73,7 @@ const DELETABLE_TYPES = new Set([ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_
 
 export async function deleteInventoryItems(
   deletions: readonly IDeletionEntry[],
+  options?: IDeleteInventoryOptions,
 ): Promise<IDeleteResult> {
   const hasReferences = deletions.some((entry) => entry.type === ITEM_TYPE_REFERENCE);
 
@@ -105,11 +116,11 @@ export async function deleteInventoryItems(
   const grouped = groupByType(deletions);
   let lastTotal: number | null = null;
 
-  for (const [type, selection] of grouped) {
+  for (const [type, group] of grouped) {
     const response = await fetch('/api/inventory', {
       method: 'DELETE',
       headers: buildAuthHeaders(),
-      body: JSON.stringify({ selection, tab: type }),
+      body: JSON.stringify({ selection: group.selection, tab: type }),
     });
 
     if (!response.ok) {
@@ -134,6 +145,7 @@ export async function deleteInventoryItems(
     }
 
     lastTotal = total;
+    options?.onGroupDeleted?.(group.entries, total);
   }
 
   return { total: lastTotal };
