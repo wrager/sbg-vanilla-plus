@@ -1238,9 +1238,14 @@ describe('inventoryCleanup module', () => {
 
     void inventoryCleanup.enable();
 
-    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
-    await Promise.resolve();
-    await Promise.resolve();
+    const response = await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'p1' }),
+    });
+    await response.json();
+    for (let step = 0; step < 6; step++) {
+      await Promise.resolve();
+    }
 
     // Истёк страховочный таймер ожидания записи inventory-cache.
     jest.advanceTimersByTime(1000);
@@ -1248,6 +1253,146 @@ describe('inventoryCleanup module', () => {
     simulateInventoryCacheWrite();
     await Promise.resolve();
     await Promise.resolve();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('медленная доставка тела POST /api/discover (>1000 мс) не сбрасывает discoverPending раньше времени', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    const deferredBody: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+    const bodyPromise = new Promise<unknown>((resolve) => {
+      deferredBody.resolve = resolve;
+    });
+    const slowResponse = makeJsonResponse({});
+    const slowClone = makeJsonResponse({});
+    jest.spyOn(slowResponse, 'json').mockReturnValue(bodyPromise);
+    jest.spyOn(slowClone, 'json').mockReturnValue(bodyPromise);
+    jest.spyOn(slowResponse, 'clone').mockReturnValue(slowClone);
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) return Promise.resolve(slowResponse);
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+
+    void inventoryCleanup.enable();
+
+    const response = await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'p1' }),
+    });
+    void response.json().then(() => {
+      simulateInventoryCacheWrite();
+    });
+
+    jest.advanceTimersByTime(1500);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    if (!deferredBody.resolve) throw new Error('deferredBody.resolve was not assigned');
+    deferredBody.resolve({ loot: [] });
+    for (let step = 0; step < 10; step++) {
+      await Promise.resolve();
+    }
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+  });
+
+  test('после завершения медленного тела без записи inventory-cache таймер сбрасывает discoverPending через 1000 мс', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    const deferredBody: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+    const bodyPromise = new Promise<unknown>((resolve) => {
+      deferredBody.resolve = resolve;
+    });
+    const slowResponse = makeJsonResponse({});
+    const slowClone = makeJsonResponse({});
+    jest.spyOn(slowClone, 'json').mockReturnValue(bodyPromise);
+    jest.spyOn(slowResponse, 'clone').mockReturnValue(slowClone);
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) return Promise.resolve(slowResponse);
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    jest.advanceTimersByTime(1500);
+    if (!deferredBody.resolve) throw new Error('deferredBody.resolve was not assigned');
+    deferredBody.resolve({ loot: [] });
+    for (let step = 0; step < 6; step++) {
+      await Promise.resolve();
+    }
+
+    jest.advanceTimersByTime(1000);
+    simulateInventoryCacheWrite();
+    for (let step = 0; step < 6; step++) {
+      await Promise.resolve();
+    }
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('ответ без response.clone сбрасывает discoverPending по таймеру 1000 мс', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    const minimalResponse = new Response(null, { status: 200 });
+    Object.defineProperty(minimalResponse, 'clone', { value: undefined });
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) return Promise.resolve(minimalResponse);
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    for (let step = 0; step < 4; step++) {
+      await Promise.resolve();
+    }
+
+    jest.advanceTimersByTime(1000);
+    simulateInventoryCacheWrite();
+    for (let step = 0; step < 6; step++) {
+      await Promise.resolve();
+    }
 
     expect(inventoryDeleteCalls()).toHaveLength(0);
   });
