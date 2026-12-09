@@ -579,4 +579,18 @@ describe('updatePointRefCount', () => {
       updatePointRefCount();
     }).not.toThrow();
   });
+
+  test('корректно показывает количество ключей для стопки с f: null', () => {
+    createInfoPopup('point-null');
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'point-null', a: 3, f: null }]),
+    );
+
+    updatePointRefCount();
+
+    const refElement = document.getElementById('i-ref');
+    expect(refElement?.textContent).toBe('КЛЮЧ 3/100');
+    expect(refElement?.getAttribute('data-has')).toBe('1');
+  });
 });

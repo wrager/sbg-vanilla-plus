@@ -146,7 +146,7 @@ export function buildCandidates(flag: MigrationFlag): IMigrationCandidates {
   let alreadyApplied = 0;
   for (const [pointGuid, stacks] of refsByPoint) {
     for (const stack of stacks) {
-      if (stack.f !== undefined && (stack.f & bit) !== 0) {
+      if (typeof stack.f === 'number' && (stack.f & bit) !== 0) {
         alreadyApplied++;
         continue;
       }

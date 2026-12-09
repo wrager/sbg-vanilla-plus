@@ -1279,6 +1279,51 @@ describe('refsOnMap lock protection', () => {
     expect(document.querySelector('.svp-toast')?.textContent).toMatch(/lock|нативный|f-flag/i);
   });
 
+  test('SBG 0.7.2: отображает и удаляет ключи с f: null, защищая f: 1, 2 и 3', async () => {
+    const items = [
+      { t: 3, a: 4, c: [100.5, 13.7], g: 'ref-null', l: 'point-null', ti: 'Open Null', f: null },
+      { t: 3, a: 2, c: [101.0, 14.0], g: 'ref-fav', l: 'point-fav', ti: 'Fav Point', f: 1 },
+      { t: 3, a: 2, c: [101.5, 14.5], g: 'ref-lock', l: 'point-lock', ti: 'Lock Point', f: 2 },
+      { t: 3, a: 2, c: [102.0, 15.0], g: 'ref-both', l: 'point-both', ti: 'Both Point', f: 3 },
+    ];
+    localStorage.setItem('inventory-cache', JSON.stringify(items));
+    clickShowButton();
+    await flushAsync();
+
+    const clickHandler = map._clickListeners[0];
+    const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
+      (r) => r.value as IOlFeature,
+    );
+    expect(allFeatures).toHaveLength(4);
+
+    for (const feature of allFeatures) {
+      (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
+        (_pixel: unknown, callback: (f: IOlFeature) => void) => {
+          callback(feature);
+        },
+      );
+      clickHandler({ pixel: [0, 0] });
+    }
+
+    window.confirm = jest.fn(() => true);
+    const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() =>
+      Promise.resolve({
+        json: () => Promise.resolve({ count: { total: 96 } }),
+      } as unknown as Response),
+    );
+    window.fetch = fetchSpy;
+
+    const trash = document.querySelector('.svp-refs-on-map-trash') as HTMLElement;
+    trash.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as { selection: Record<string, number> };
+    expect(body.selection).toEqual({ 'ref-null': 4 });
+  });
+
   test('race-protection: точка, получившая замочек или звёздочку между confirm и DELETE, выпадает из payload', async () => {
     // Сценарий: ref-1 (point-1, f=0) и ref-2 (point-2, f=0) изначально оба
     // открыты. Пользователь выбирает обе, нажимает trash, видит confirm и

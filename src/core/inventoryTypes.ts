@@ -25,11 +25,12 @@ export interface IInventoryReference {
   t: typeof ITEM_TYPE_REFERENCE;
   l: string;
   a: number;
-  // Bitfield-флаги, проставляемые сервером в ответе /api/inventory (SBG 0.6.1+).
-  // Бит 0 — favorite, бит 1 — locked. Поле опциональное: на 0.6.0 сервер его
-  // не возвращает, и проверки `(item.f & 0bX)` корректно дают 0 для undefined.
-  // См. refs/game/script.js:3404-3405 — `is_fav = !!(item?.f & 0b1)`.
-  f?: number;
+  /**
+   * Bitfield-флаги от сервера в /api/inventory: бит 0 - favorite, бит 1 - locked.
+   * Поле отсутствует на 0.6.0 (undefined), равно null для неотмеченных стопок в 0.7.2
+   * и целому числу при наличии флагов (или 0 на 0.6.1).
+   */
+  f?: number | null;
 }
 
 /** Нативные флаги SBG 0.6.1, применяемые через POST /api/marks. */
@@ -96,10 +97,11 @@ export function isInventoryReference(value: unknown): value is IInventoryReferen
   ) {
     return false;
   }
-  // f опциональный: на 0.6.0 он отсутствует. Если присутствует - обязан быть
-  // целым числом: это битовое поле, NaN/Infinity имеют typeof === 'number' но
-  // дают 0 при побитовых операциях, маскируя некорректные данные сервера.
-  if (value.f !== undefined && !Number.isInteger(value.f)) return false;
+  /*
+   * undefined (0.6.0) и null (0.7.2, без флагов) валидны; прочие значения обязаны быть
+   * целым числом: NaN/Infinity имеют typeof === 'number', но дают 0 при битовых операциях.
+   */
+  if (value.f !== undefined && value.f !== null && !Number.isInteger(value.f)) return false;
   return true;
 }
 

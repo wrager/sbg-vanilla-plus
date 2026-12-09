@@ -709,6 +709,44 @@ describe('calculateDeletions', () => {
     const result = calculateDeletions(items, limits);
     expect(result).toEqual([{ guid: 'c1', type: 1, level: 5, amount: 3 }]);
   });
+
+  test('fast mode (SBG 0.7.2): удаляет излишек ключей с f: null и защищает f: 1, 2 и 3', () => {
+    const limits = unlimitedLimits();
+    limits.referencesMode = 'fast';
+    limits.referencesFastLimit = 2;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
+        { g: 'r-fav', t: 3, l: 'p-fav', a: 5, f: 1 },
+        { g: 'r-lock', t: 3, l: 'p-lock', a: 5, f: 2 },
+        { g: 'r-both', t: 3, l: 'p-both', a: 5, f: 3 },
+      ]),
+    );
+    const items = parseInventoryCache();
+    const result = calculateDeletions(items, limits);
+    expect(result).toEqual([
+      { guid: 'r-null', type: 3, level: null, amount: 3, pointGuid: 'p-null' },
+    ]);
+    localStorage.removeItem('inventory-cache');
+  });
+
+  test('fast mode (SBG 0.7.2): блокирует удаление ключей на миксе f: null и f: undefined', () => {
+    const limits = unlimitedLimits();
+    limits.referencesMode = 'fast';
+    limits.referencesFastLimit = 0;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
+        { g: 'r-legacy', t: 3, l: 'p-legacy', a: 3 },
+      ]),
+    );
+    const items = parseInventoryCache();
+    const result = calculateDeletions(items, limits);
+    expect(result).toEqual([]);
+    localStorage.removeItem('inventory-cache');
+  });
 });
 
 // --- formatDeletionSummary ---
