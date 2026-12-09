@@ -517,6 +517,64 @@ describe('updateInventoryCache', () => {
       { g: 'r1', t: 3, l: 'point-abc', a: 15 },
     ]);
   });
+
+  test('preserves t=5, t=6, t=7, t=99 and keys with f: null and extra fields when deleting cores/catalysers', () => {
+    const initial = [
+      { g: 'c1', t: 1, l: 5, a: 10 },
+      { g: 'k1', t: 2, l: 3, a: 6 },
+      { g: 'r-null', t: 3, l: 'point-1', a: 4, f: null, c: [55.7, 37.6], ti: 'Point 1' },
+      { g: 'sp5', t: 5, l: 1, a: 2 },
+      { g: 'sp6', t: 6, l: 1, a: 3, extra: 'keep-me' },
+      { g: 'sp7', t: 7, l: 2, a: 1 },
+      { g: 'sp99', t: 99, l: 'future', a: 5, meta: { nested: true } },
+    ];
+    localStorage.setItem('inventory-cache', JSON.stringify(initial));
+
+    updateInventoryCache([
+      { guid: 'c1', type: 1, level: 5, amount: 4 },
+      { guid: 'k1', type: 2, level: 3, amount: 6 },
+    ]);
+
+    const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as unknown[];
+    expect(cache).toEqual([
+      { g: 'c1', t: 1, l: 5, a: 6 },
+      { g: 'r-null', t: 3, l: 'point-1', a: 4, f: null, c: [55.7, 37.6], ti: 'Point 1' },
+      { g: 'sp5', t: 5, l: 1, a: 2 },
+      { g: 'sp6', t: 6, l: 1, a: 3, extra: 'keep-me' },
+      { g: 'sp7', t: 7, l: 2, a: 1 },
+      { g: 'sp99', t: 99, l: 'future', a: 5, meta: { nested: true } },
+    ]);
+  });
+
+  test('preserves f: null and extra fields (c, ti) on partial key deletion', () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'point-1', a: 5, f: null, c: [55.7, 37.6], ti: 'Point 1' },
+      ]),
+    );
+
+    updateInventoryCache([
+      { guid: 'r-null', type: 3, level: null, amount: 2, pointGuid: 'point-1' },
+    ]);
+
+    const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as unknown[];
+    expect(cache).toEqual([
+      { g: 'r-null', t: 3, l: 'point-1', a: 3, f: null, c: [55.7, 37.6], ti: 'Point 1' },
+    ]);
+  });
+
+  test('sums multiple deletion entries for the same guid', () => {
+    setCache([{ g: 'c1', t: 1, l: 5, a: 10 }]);
+
+    updateInventoryCache([
+      { guid: 'c1', type: 1, level: 5, amount: 3 },
+      { guid: 'c1', type: 1, level: 5, amount: 4 },
+    ]);
+
+    const cache = getCache();
+    expect(cache).toEqual([{ g: 'c1', t: 1, l: 5, a: 3 }]);
+  });
 });
 
 describe('updatePointRefCount', () => {
