@@ -206,14 +206,22 @@ function cancelDiscoverPending(expectedToken?: number): void {
   clearDiscoverPendingTimer();
 }
 
-function armDiscoverPending(): number {
+function scheduleDiscoverPendingTimeout(token: number): void {
+  if (!discoverPending || discoverToken !== token) return;
+  clearDiscoverPendingTimer();
+  discoverPendingTimer = setTimeout(() => {
+    cancelDiscoverPending(token);
+  }, DISCOVER_PENDING_TIMEOUT_MS);
+}
+
+function armDiscoverPending(startTimeoutImmediately: boolean): number {
   clearDiscoverPendingTimer();
   discoverToken++;
   const token = discoverToken;
   discoverPending = true;
-  discoverPendingTimer = setTimeout(() => {
-    cancelDiscoverPending(token);
-  }, DISCOVER_PENDING_TIMEOUT_MS);
+  if (startTimeoutImmediately) {
+    scheduleDiscoverPendingTimeout(token);
+  }
   return token;
 }
 
@@ -223,16 +231,20 @@ function handleDiscoverResponse(response: Response): void {
     if (!response.ok) return;
     /*
      * Клонируем ответ до взведения discoverPending: если clone() бросит,
-     * ожидание не останется взведённым на время страховочного таймера.
+     * ожидание не останется взведённым. При наличии clone() страховочный таймер
+     * стартует только после завершения чтения тела, чтобы медленная доставка
+     * ответа по сети не сбрасывала ожидание до doDiscovery.
      */
     const cloned = typeof response.clone === 'function' ? response.clone() : null;
-    const token = armDiscoverPending();
+    const token = armDiscoverPending(cloned === null);
     if (cloned !== null) {
       void cloned.json().then(
         (payload: unknown) => {
           if (!isRecord(payload) || Boolean(payload.error)) {
             cancelDiscoverPending(token);
+            return;
           }
+          scheduleDiscoverPendingTimeout(token);
         },
         () => {
           cancelDiscoverPending(token);
