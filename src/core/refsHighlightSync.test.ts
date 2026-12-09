@@ -239,4 +239,69 @@ describe('syncRefsCountForPoints', () => {
 
     expect(feature._changedCalls).toBe(0);
   });
+
+  test('строковое highlight["7"] = "2" при пустом кэше перезаписывается в число 0', async () => {
+    const highlight: Record<string, unknown> = { '7': '2' };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(0);
+    expect(feature._changedCalls).toBe(1);
+  });
+
+  test('строковое highlight["7"] = "0" при пустом кэше перезаписывается в число 0', async () => {
+    const highlight: Record<string, unknown> = { '7': '0' };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(0);
+    expect(feature._changedCalls).toBe(1);
+  });
+
+  test('строковое highlight["7"] = "2" при amount=2 в кэше нормализуется в число 2', async () => {
+    const highlight: Record<string, unknown> = { '7': '2' };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([{ g: 's1', t: 3, l: 'point-a', a: 2 }]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(2);
+    expect(feature._changedCalls).toBe(1);
+  });
+
+  test('отсутствующий ключ highlight["7"] (undefined) при пустом кэше - silent skip', async () => {
+    const highlight: Record<string, unknown> = { '4': false };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect('7' in highlight).toBe(false);
+    expect(feature._changedCalls).toBe(0);
+  });
+
+  test('highlight["7"] = null при пустом кэше - silent skip', async () => {
+    const highlight: Record<string, unknown> = { '7': null };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+    setInventory([]);
+
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBeNull();
+    expect(feature._changedCalls).toBe(0);
+  });
 });
