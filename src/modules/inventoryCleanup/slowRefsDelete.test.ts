@@ -975,6 +975,64 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     fetchSpy.mockRestore();
   });
 
+  test('SBG 0.7.2: ключи с f: null находятся и удаляются, f: 1/2/3 защищены', async () => {
+    setSlowSettings();
+    setPlayerTeam(1);
+    setLockMigrationDone();
+    localStorage.setItem('auth', 'test-token');
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'point-open', a: 8, f: null },
+        { g: 'r-fav', t: 3, l: 'point-fav', a: 8, f: 1 },
+        { g: 'r-lock', t: 3, l: 'point-lock', a: 8, f: 2 },
+        { g: 'r-both', t: 3, l: 'point-both', a: 8, f: 3 },
+      ]),
+    );
+    makeBar();
+    await loadFavoritesForTest();
+
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const fetchSpy = jest.spyOn(window, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/point')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ data: { te: 1 } }),
+        } as unknown as Response);
+      }
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ count: { total: 100 } }),
+        } as unknown as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({}),
+      } as unknown as Response);
+    });
+
+    installSlowRefsDelete();
+    const button = getButton();
+    if (!button) throw new Error('button missing');
+    button.click();
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 200);
+    });
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const deleteCalls = fetchSpy.mock.calls.filter((args) => args[1]?.method === 'DELETE');
+    expect(deleteCalls).toHaveLength(1);
+    const init = deleteCalls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as { selection: Record<string, number> };
+    expect(body.selection).toEqual({ 'r-null': 3 });
+
+    confirmSpy.mockRestore();
+    fetchSpy.mockRestore();
+  });
+
   test('обновляет #self-info__inv в "0" при полном опустошении инвентаря', async () => {
     localStorage.setItem(
       'svp_inventoryCleanup',

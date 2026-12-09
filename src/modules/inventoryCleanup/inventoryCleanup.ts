@@ -18,15 +18,23 @@ import {
 import { installSlowRefsDelete, uninstallSlowRefsDelete } from './slowRefsDelete';
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
+import { isRecord } from '../../core/isRecord';
 import { showToast } from '../../core/toast';
 
 const MODULE_ID = 'inventoryCleanup';
 
-const ACTION_SELECTORS = '#discover, .discover-mod';
+const DISCOVER_URL_PATTERN = /\/api\/discover(\?|$)/;
+const DISCOVER_PENDING_TIMEOUT_MS = 1000;
 const DEBUG_INV_KEY = 'svp_debug_inv';
 
 let cleanupInProgress = false;
 let discoverPending = false;
+let discoverToken = 0;
+let discoverPendingTimer: ReturnType<typeof setTimeout> | null = null;
+let discoverHookEnabled = false;
+let discoverFetchInstalled = false;
+let originalFetchBeforePatch: typeof window.fetch | null = null;
+let discoverHookFailureReported = false;
 let originalSetItem: typeof Storage.prototype.setItem | null = null;
 let setItemPatchTarget: 'instance' | 'prototype' | null = null;
 
@@ -159,21 +167,122 @@ function collectRefPointGuids(
   return Array.from(set);
 }
 
-function isDiscoverButton(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  const button = target.closest(ACTION_SELECTORS);
-  if (!(button instanceof HTMLButtonElement)) return false;
-  return !button.disabled;
+function extractUrl(input: RequestInfo | URL): string | null {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.toString();
+  return typeof input.url === 'string' ? input.url : null;
 }
 
-function onClickCapture(event: Event): void {
-  if (!isDiscoverButton(event.target)) return;
-  discoverPending = true;
+function extractMethod(input: RequestInfo | URL, init: RequestInit | undefined): string {
+  if (typeof init?.method === 'string') return init.method.toUpperCase();
+  if (typeof input !== 'string' && !(input instanceof URL) && typeof input.method === 'string') {
+    return input.method.toUpperCase();
+  }
+  return 'GET';
 }
 
-function onInventoryCacheUpdated(): void {
+function isDiscoverPostRequest(input: RequestInfo | URL, init: RequestInit | undefined): boolean {
+  const url = extractUrl(input);
+  if (url === null || !DISCOVER_URL_PATTERN.test(url)) return false;
+  return extractMethod(input, init) === 'POST';
+}
+
+function reportDiscoverHookFailure(error: unknown): void {
+  if (discoverHookFailureReported) return;
+  discoverHookFailureReported = true;
+  console.error(`[SVP ${MODULE_ID}] ошибка обработки ответа discover:`, error);
+}
+
+function clearDiscoverPendingTimer(): void {
+  if (discoverPendingTimer !== null) {
+    clearTimeout(discoverPendingTimer);
+    discoverPendingTimer = null;
+  }
+}
+
+function cancelDiscoverPending(expectedToken?: number): void {
+  if (expectedToken !== undefined && discoverToken !== expectedToken) return;
   discoverPending = false;
-  void runCleanup();
+  clearDiscoverPendingTimer();
+}
+
+function armDiscoverPending(): number {
+  clearDiscoverPendingTimer();
+  discoverToken++;
+  const token = discoverToken;
+  discoverPending = true;
+  discoverPendingTimer = setTimeout(() => {
+    cancelDiscoverPending(token);
+  }, DISCOVER_PENDING_TIMEOUT_MS);
+  return token;
+}
+
+function handleDiscoverResponse(response: Response): void {
+  if (!discoverHookEnabled) return;
+  try {
+    if (!response.ok) return;
+    /*
+     * Клонируем ответ до взведения discoverPending: если clone() бросит,
+     * ожидание не останется взведённым на время страховочного таймера.
+     */
+    const cloned = typeof response.clone === 'function' ? response.clone() : null;
+    const token = armDiscoverPending();
+    if (cloned !== null) {
+      void cloned.json().then(
+        (payload: unknown) => {
+          if (!isRecord(payload) || Boolean(payload.error)) {
+            cancelDiscoverPending(token);
+          }
+        },
+        () => {
+          cancelDiscoverPending(token);
+        },
+      );
+    }
+  } catch (error) {
+    reportDiscoverHookFailure(error);
+  }
+}
+
+/**
+ * Ставит перехватчик window.fetch один раз за жизнь страницы: полное снятие на
+ * disable выкинуло бы из цепочки обёртки других модулей, установленные позже.
+ * Переключение активности идёт через discoverHookEnabled.
+ */
+function installDiscoverFetchHook(): void {
+  if (discoverFetchInstalled) return;
+  discoverFetchInstalled = true;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- The wrapper forwards this explicitly with apply below.
+  const originalFetch = window.fetch;
+  originalFetchBeforePatch = originalFetch;
+  window.fetch = function patchedFetch(
+    this: typeof window,
+    ...args: Parameters<typeof window.fetch>
+  ): Promise<Response> {
+    const responsePromise = originalFetch.apply(this, args);
+    if (!discoverHookEnabled) return responsePromise;
+    try {
+      if (!isDiscoverPostRequest(args[0], args[1])) return responsePromise;
+      void responsePromise.then(handleDiscoverResponse, () => {
+        // Сетевой сбой: игре уже сообщено через rejection основного промиса.
+      });
+    } catch (error) {
+      reportDiscoverHookFailure(error);
+    }
+    return responsePromise;
+  };
+}
+
+/** Сбрасывает перехватчик window.fetch между тестами. */
+export function uninstallDiscoverFetchHookForTest(): void {
+  if (!discoverFetchInstalled) return;
+  if (originalFetchBeforePatch) window.fetch = originalFetchBeforePatch;
+  originalFetchBeforePatch = null;
+  discoverFetchInstalled = false;
+  discoverHookEnabled = false;
+  discoverHookFailureReported = false;
+  discoverToken++;
+  cancelDiscoverPending();
 }
 
 function installSetItemInterceptor(): void {
@@ -190,9 +299,15 @@ function installSetItemInterceptor(): void {
   const wrapper = function (key: string, value: string): void {
     nativeSetItem.call(localStorage, key, value);
     if (key === INVENTORY_CACHE_KEY && discoverPending) {
-      // Запустить очистку в следующей микротаске, чтобы игра завершила
-      // обработку ответа discover (обновление DOM-счётчика и т.д.)
-      void Promise.resolve().then(onInventoryCacheUpdated);
+      cancelDiscoverPending();
+      /*
+       * Запускаем очистку в следующей микротаске, чтобы игра завершила
+       * обработку ответа discover (обновление DOM-счётчика и т.д.).
+       */
+      void Promise.resolve().then(() => {
+        if (!discoverHookEnabled) return;
+        void runCleanup();
+      });
     }
   };
 
@@ -238,7 +353,9 @@ export const inventoryCleanup: IFeatureModule = {
   init() {},
 
   enable() {
-    document.addEventListener('click', onClickCapture, true);
+    installDiscoverFetchHook();
+    discoverHookEnabled = true;
+    discoverHookFailureReported = false;
     installSetItemInterceptor();
     initCleanupSettingsUi();
     installSlowRefsDelete();
@@ -246,9 +363,10 @@ export const inventoryCleanup: IFeatureModule = {
   },
 
   disable() {
-    document.removeEventListener('click', onClickCapture, true);
+    discoverHookEnabled = false;
+    discoverToken++;
+    cancelDiscoverPending();
     uninstallSetItemInterceptor();
-    discoverPending = false;
     destroyCleanupSettingsUi();
     uninstallSlowRefsDelete();
     uninstallNativeGarbageGuard();

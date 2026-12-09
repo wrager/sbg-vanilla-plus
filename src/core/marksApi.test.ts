@@ -19,7 +19,9 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function setInventory(items: { g: string; t: number; l: string; a: number; f?: number }[]): void {
+function setInventory(
+  items: { g: string; t: number; l: string; a: number; f?: number | null }[],
+): void {
   localStorage.setItem('inventory-cache', JSON.stringify(items));
 }
 
@@ -160,5 +162,35 @@ describe('postMark — обновление inventory-cache', () => {
     await postMark('s-missing', 'locked');
     const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as { f: number }[];
     expect(cache[0].f).toBe(0);
+  });
+
+  test('стопка с f: null - result=true ставит favorite бит 1', async () => {
+    setInventory([{ g: 's1', t: 3, l: 'p1', a: 5, f: null }]);
+    ok(true);
+    await postMark('s1', 'favorite');
+    const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as {
+      f: number | null;
+    }[];
+    expect(cache[0].f).toBe(0b01);
+  });
+
+  test('стопка с f: null - result=true ставит locked бит 2', async () => {
+    setInventory([{ g: 's1', t: 3, l: 'p1', a: 5, f: null }]);
+    ok(true);
+    await postMark('s1', 'locked');
+    const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as {
+      f: number | null;
+    }[];
+    expect(cache[0].f).toBe(0b10);
+  });
+
+  test('стопка с f: null - result=false не портит кэш', async () => {
+    setInventory([{ g: 's1', t: 3, l: 'p1', a: 5, f: null }]);
+    ok(false);
+    await postMark('s1', 'locked');
+    const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as {
+      f: number | null;
+    }[];
+    expect(cache[0].f).toBeNull();
   });
 });
