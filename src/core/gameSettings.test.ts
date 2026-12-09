@@ -1,5 +1,5 @@
 import { stubPrefersColorSchemeDark } from '../__mocks__/jestPolyfills';
-import { isGameCartoDbBaselayer, isGameDarkTheme, readGameSetting } from './gameSettings';
+import { isGameDarkTheme, readGameSetting, supportsDarkGameBaselayer } from './gameSettings';
 
 describe('readGameSetting', () => {
   afterEach(() => {
@@ -163,31 +163,32 @@ describe('isGameDarkTheme', () => {
   });
 });
 
-describe('isGameCartoDbBaselayer', () => {
+describe('поддержка тёмного стиля подложки', () => {
   afterEach(() => {
     localStorage.clear();
   });
 
-  test('явная база cdb: CartoDB', () => {
-    localStorage.setItem('settings', JSON.stringify({ base: 'cdb' }));
-    expect(isGameCartoDbBaselayer()).toBe(true);
+  test('ключа settings нет: CartoDB поддерживает тёмный стиль', () => {
+    expect(readGameSetting('base')).toBe('cdb');
+    expect(supportsDarkGameBaselayer()).toBe(true);
   });
 
-  // Дефолт базы в игре - 'cdb', и у игрока, ни разу не заходившего в
-  // настройки, ключа нет: подложка при этом всё равно CartoDB.
-  test('ключа settings нет: CartoDB (дефолт игры)', () => {
-    expect(isGameCartoDbBaselayer()).toBe(true);
+  test.each(['cdb', 'ofm'])('подложка %s поддерживает тёмный стиль', (base) => {
+    localStorage.setItem('settings', JSON.stringify({ base }));
+    expect(supportsDarkGameBaselayer()).toBe(true);
   });
 
-  test('явная база osm: не CartoDB', () => {
-    localStorage.setItem('settings', JSON.stringify({ base: 'osm' }));
-    expect(isGameCartoDbBaselayer()).toBe(false);
+  test.each(['osm', 'nil'])('у подложки %s нет собственного тёмного стиля', (base) => {
+    localStorage.setItem('settings', JSON.stringify({ base }));
+    expect(supportsDarkGameBaselayer()).toBe(false);
   });
 
-  // Ключ есть, поля base в нём нет: игра берёт 'osm' (getSettings('base') ||
-  // 'osm'), а не свой дефолт 'cdb'.
-  test('поля base нет в ключе: не CartoDB', () => {
-    localStorage.setItem('settings', JSON.stringify({ theme: 'dark' }));
-    expect(isGameCartoDbBaselayer()).toBe(false);
+  test.each([
+    { name: 'поля base нет', base: undefined },
+    { name: 'поле base пустое', base: '' },
+  ])('$name: действует тёмный стиль OpenFreeMap', ({ base }) => {
+    localStorage.setItem('settings', JSON.stringify({ base }));
+    expect(readGameSetting('base')).toBe(base);
+    expect(supportsDarkGameBaselayer()).toBe(true);
   });
 });

@@ -45,7 +45,9 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function setInventory(items: { g: string; t: number; l: string; a: number; f?: number }[]): void {
+function setInventory(
+  items: { g: string; t: number; l: string; a: number; f?: number | null }[],
+): void {
   localStorage.setItem('inventory-cache', JSON.stringify(items));
 }
 
@@ -118,6 +120,21 @@ describe('buildCandidates', () => {
     ]);
     const candidates = buildCandidates('favorite');
     expect(candidates.toSend.map((i) => i.itemGuid)).toEqual(['s1']);
+  });
+
+  test('стопки с f: null (SBG 0.7.2) попадают в toSend для favorite и locked', () => {
+    favoritedGuidsMock = new Set(['p-fav']);
+    setInventory([
+      { g: 's-null', t: 3, l: 'p-fav', a: 2, f: null },
+      { g: 's-locked', t: 3, l: 'p-fav', a: 1, f: 0b10 },
+    ]);
+    const favCandidates = buildCandidates('favorite');
+    expect(favCandidates.toSend.map((i) => i.itemGuid)).toEqual(['s-null', 's-locked']);
+    expect(favCandidates.alreadyApplied).toBe(0);
+
+    const lockCandidates = buildCandidates('locked');
+    expect(lockCandidates.toSend.map((i) => i.itemGuid)).toEqual(['s-null']);
+    expect(lockCandidates.alreadyApplied).toBe(1);
   });
 });
 
@@ -435,6 +452,16 @@ describe('inferAndPersistLockMigrationDone', () => {
     // проставит флаг через явное действие.
     favoritedGuidsMock = new Set<string>(['p1']);
     setInventory([{ g: 'r1', t: 3, l: 'p1', a: 0, f: 0b10 }]);
+    inferAndPersistLockMigrationDone();
+    expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
+  });
+
+  test('legacy-точка с неотмеченной стопкой f: null не даёт выставить done даже при другой locked-точке', () => {
+    favoritedGuidsMock = new Set<string>(['p1', 'p2']);
+    setInventory([
+      { g: 'r1', t: 3, l: 'p1', a: 5, f: 0b10 },
+      { g: 'r2', t: 3, l: 'p2', a: 3, f: null },
+    ]);
     inferAndPersistLockMigrationDone();
     expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
   });

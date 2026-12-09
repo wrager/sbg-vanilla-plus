@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -91,4 +92,58 @@ test('reject stale versions in either lockfile location', (t) => {
     write('package-lock.json', JSON.stringify(lock));
     assert.throws(() => checkRelease(directory), /Lockfile/);
   }
+});
+
+test('CI проверяет версии до подготовки заметок только у открытого релизного PR бота', (t) => {
+  const { directory, write } = fixture(t);
+  write('RELEASE_NOTES.md', '# v0.15.0\n');
+  const repository = 'wrager/sbg-vanilla-plus';
+  const pull = {
+    state: 'open',
+    title: 'chore(main): release 0.15.1',
+    user: { login: 'github-actions[bot]' },
+    base: { ref: 'main', sha: 'a'.repeat(40) },
+    head: {
+      ref: 'release-please--branches--main--components--sbg-vanilla-plus',
+      sha: 'b'.repeat(40),
+      repo: { full_name: repository },
+    },
+  };
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const command = workflow.match(/^\s*- run: npm run release:check(?: -- ([^\r\n]+))?\s*$/m);
+  assert.ok(command, 'Ожидается шаг release:check в CI');
+  const args = command[1]?.trim().split(/\s+/) ?? [];
+  const run = (event, pullRequest) => {
+    write('event.json', JSON.stringify({ pull_request: pullRequest }));
+    return spawnSync(process.execPath, [join(import.meta.dirname, 'checkRelease.mjs'), ...args], {
+      cwd: directory,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_EVENT_NAME: event,
+        GITHUB_EVENT_PATH: join(directory, 'event.json'),
+        GITHUB_REPOSITORY: repository,
+      },
+    });
+  };
+  const draft = run('pull_request', pull);
+  assert.equal(draft.status, 0, draft.stderr);
+  for (const changes of [
+    { user: { login: 'contributor' } },
+    { head: { ...pull.head, ref: 'feature' } },
+    { head: { ...pull.head, repo: { full_name: 'fork/sbg-vanilla-plus' } } },
+    { base: { ...pull.base, ref: 'other' } },
+    { state: 'closed' },
+  ]) {
+    const result = run('pull_request', { ...pull, ...changes });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /RELEASE_NOTES\.md must start/);
+  }
+  const main = run('push');
+  assert.notEqual(main.status, 0);
+  assert.match(main.stderr, /RELEASE_NOTES\.md must start/);
+  write('.release-please-manifest.json', JSON.stringify({ '.': '0.15.0' }));
+  const invalid = run('pull_request', pull);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Release Please manifest/);
 });

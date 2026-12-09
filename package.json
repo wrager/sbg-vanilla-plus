@@ -1,6 +1,6 @@
 {
   "name": "sbg-vanilla-plus",
-  "version": "0.15.1",
+  "version": "0.15.3",
   "type": "module",
   "private": true,
   "description": "UI/UX enhancements for SBG",
@@ -13,14 +13,14 @@
   "sideEffects": false,
   "license": "MIT",
   "engines": {
-    "node": "^24.15.0"
+    "node": "^26.0.0"
   },
   "scripts": {
     "dev": "vite",
     "dev:watch": "vite build --mode debug --watch",
     "build": "vite build",
     "build:debug": "vite build --mode debug",
-    "test:build": "node --test scripts/buildWorkflow.test.mjs scripts/checkRelease.test.mjs scripts/toolchain.test.mjs",
+    "test:build": "node --test scripts/buildWorkflow.test.mjs scripts/checkRelease.test.mjs scripts/toolchain.test.mjs scripts/releaseNotes.test.mjs scripts/releaseHeading.test.mjs",
     "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -29,7 +29,11 @@
     "skills:sync": "node scripts/syncSkills.mjs --write",
     "skills:check": "node scripts/syncSkills.mjs --check && node --test scripts/syncSkills.test.mjs",
     "refs:fetch": "node scripts/fetchRefs.mjs",
-    "release:check": "node scripts/checkRelease.mjs"
+    "test:release-check": "node --test scripts/checkRelease.test.mjs",
+    "release:check": "node scripts/checkRelease.mjs",
+    "release:inspect": "node scripts/releaseNotes.mjs inspect",
+    "release:prepare": "node scripts/prepareRelease.mjs",
+    "test:release-notes": "node --test scripts/releaseNotes.test.mjs scripts/releaseHeading.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -44,7 +48,7 @@
     "eslint-config-prettier": "^10.1.8",
     "fake-indexeddb": "^6.2.6",
     "jest": "^30.5.2",
-    "jsdom": "^30.1.3",
+    "jsdom": "^31.0.0",
     "magic-string": "^1.4.3",
     "prettier": "^3.9.10",
     "ts-jest": "^29.4.15",

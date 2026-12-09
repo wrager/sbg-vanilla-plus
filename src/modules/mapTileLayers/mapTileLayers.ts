@@ -13,18 +13,13 @@ const CUSTOM_VALUE = 'svp-custom';
 const CUSTOM_DARK_VALUE = 'svp-custom-dark';
 const TILE_FILTER_ID = 'mapTileLayersFilter';
 /*
- * Фильтр вешается на сам слой .ol-layer__base, а не на его canvas: игра
- * фильтрует этот же div правилом
- * ":root[data-theme='dark'] .ol-layer__base[data-code='osm']"
- * (refs/game/css/variables.css). Фильтры предка и потомка не отменяют друг
- * друга, а перемножаются: "filter: none" на canvas не снимал игровую инверсию,
- * а наша инверсия ложилась поверх игровой и давала двойную. На одном элементе
- * !important-объявление автора выигрывает у обычного, поэтому наш фильтр
- * побеждает игровой при любых data-theme и data-code - оба игра выставляет по
- * своим настройкам, до которых модуль не дотягивается.
+ * Фильтр игры висит на самом слое. Если применить инверсию к canvas внутри
+ * него, тёмный вариант OSM инвертирует подложку второй раз.
  */
 const LIGHT_FILTER_CSS = '.ol-layer__base { filter: none !important; }';
 const DARK_FILTER_CSS = '.ol-layer__base { filter: invert(1) hue-rotate(180deg) !important; }';
+const BASE_FILTERS =
+  'brightness(var(--bfbrgt, 1)) contrast(var(--bfcntr, 1)) saturate(var(--bfstrn, 1))';
 
 type TileLayer = IOlLayer & {
   setSource(source: unknown): void;
@@ -35,6 +30,8 @@ const LABEL_CUSTOM_DARK = { en: 'Custom tiles (dark)', ru: 'Свои тайлы 
 
 let enabled = false;
 let gameTileLayer: TileLayer | null = null;
+let gameVectorLayer: IOlLayer | null = null;
+let restoreLayerMethods: (() => void) | null = null;
 let originalSource: IOlVectorSource | null = null;
 let originalSetSource: ((source: unknown) => void) | null = null;
 let gameRequestedSource: unknown = null;
@@ -45,12 +42,61 @@ let boundChangeHandler: ((event: Event) => void) | null = null;
 let changeTarget: Element | null = null;
 let lastGameRadioValue: string | null = null;
 
-export function findBaseTileLayer(olMap: IOlMap): TileLayer | null {
+interface IBaseLayers {
+  raster: TileLayer;
+  vector: IOlLayer | null;
+}
+
+export function findBaseLayers(olMap: IOlMap): IBaseLayers | null {
   for (const layer of olMap.getLayers().getArray()) {
-    if (layer.get('name') === 'points') continue;
-    if (hasTileSource(layer)) return layer;
+    const children = layer.getLayers?.().getArray();
+    if (children) {
+      const raster = children.find((child) => child.getClassName?.() === 'ol-layer__base raster');
+      const vector = children.find((child) => child.getClassName?.() === 'ol-layer__base vector');
+      if (
+        raster &&
+        vector &&
+        hasTileSource(raster) &&
+        raster.setVisible &&
+        vector.setVisible &&
+        raster.getVisible &&
+        vector.getVisible
+      ) {
+        return { raster, vector };
+      }
+    } else if (layer.getClassName?.() === 'ol-layer__base' && hasTileSource(layer)) {
+      return { raster: layer, vector: null };
+    }
   }
   return null;
+}
+
+function saveLayerMethod(layer: IOlLayer, name: 'setVisible' | 'setSource'): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(layer, name);
+  return () => {
+    if (descriptor) Object.defineProperty(layer, name, descriptor);
+    else Reflect.deleteProperty(layer, name);
+  };
+}
+
+/*
+ * При смене темы игра снова выбирает видимую подложку. Сохраняем её выбор
+ * для возврата к штатной карте, пока на экране остаются свои тайлы.
+ */
+function holdVisibility(layer: IOlLayer, visible: boolean): () => void {
+  const setVisible = layer.setVisible?.bind(layer);
+  const initial = layer.getVisible?.();
+  if (!setVisible || initial === undefined) throw new Error('Недоступна видимость подложки');
+  let requested = initial;
+  const restore = saveLayerMethod(layer, 'setVisible');
+  setVisible(visible);
+  layer.setVisible = (value) => {
+    requested = value;
+  };
+  return () => {
+    restore();
+    setVisible(requested);
+  };
 }
 
 function loadSelectedLayer(): string | null {
@@ -67,6 +113,17 @@ function isCustomValue(value: string): boolean {
 
 function lockGameSource(): void {
   if (!gameTileLayer || originalSetSource) return;
+  const restoreSource = saveLayerMethod(gameTileLayer, 'setSource');
+  restoreLayerMethods = restoreSource;
+  if (gameVectorLayer) {
+    const restoreVector = holdVisibility(gameVectorLayer, false);
+    const restoreRaster = holdVisibility(gameTileLayer, true);
+    restoreLayerMethods = () => {
+      restoreSource();
+      restoreRaster();
+      restoreVector();
+    };
+  }
   originalSource = gameTileLayer.getSource();
   originalSetSource = gameTileLayer.setSource.bind(gameTileLayer);
   gameTileLayer.setSource = (source: unknown) => {
@@ -84,7 +141,8 @@ function lockGameSource(): void {
  */
 function unlockGameSource(forceOriginal = false): void {
   if (!gameTileLayer || !originalSetSource) return;
-  gameTileLayer.setSource = originalSetSource;
+  restoreLayerMethods?.();
+  restoreLayerMethods = null;
   if (!forceOriginal && hasGameRequest) {
     gameTileLayer.setSource(gameRequestedSource);
   } else {
@@ -107,7 +165,13 @@ function applyTileSource(url: string, variant: string): void {
   }
 
   const isDark = variant === CUSTOM_DARK_VALUE;
-  injectStyles(isDark ? DARK_FILTER_CSS : LIGHT_FILTER_CSS, TILE_FILTER_ID);
+  if (gameVectorLayer) {
+    const hue = isDark ? 'calc(var(--bfhuer, 0deg) + 180deg)' : 'var(--bfhuer, 0deg)';
+    const filter = `${isDark ? 'invert(1) ' : ''}${BASE_FILTERS} hue-rotate(${hue})`;
+    injectStyles(`.ol-layer__base.raster { filter: ${filter} !important; }`, TILE_FILTER_ID);
+  } else {
+    injectStyles(isDark ? DARK_FILTER_CSS : LIGHT_FILTER_CSS, TILE_FILTER_ID);
+  }
 }
 
 function removeCustomTiles(): void {
@@ -133,10 +197,9 @@ function injectIntoPopup(popup: Element): void {
   const list = popup.querySelector('.layers-config__list');
   if (!list) return;
 
-  const lastGameRadio = popup.querySelector<HTMLInputElement>(
-    'input[name="baselayer"][value="goo"]',
-  );
-  const insertAfter = lastGameRadio?.closest('.layers-config__entry') ?? null;
+  const gameRadios = list.querySelectorAll<HTMLInputElement>('input[name="baselayer"]');
+  if (gameRadios.length === 0) return;
+  const insertAfter = gameRadios[gameRadios.length - 1].closest('.layers-config__entry');
   if (!insertAfter) return;
 
   const urlWrapper = document.createElement('div');
@@ -292,10 +355,10 @@ export const mapTileLayers: IFeatureModule = {
     return getOlMap().then((olMap) => {
       if (!enabled) return;
 
-      gameTileLayer = findBaseTileLayer(olMap);
-      if (!gameTileLayer) return;
-
-      originalSource = gameTileLayer.getSource();
+      const layers = findBaseLayers(olMap);
+      if (!layers) return;
+      gameTileLayer = layers.raster;
+      gameVectorLayer = layers.vector;
 
       const saved = loadSelectedLayer();
       const url = loadTileUrl();
@@ -327,6 +390,7 @@ export const mapTileLayers: IFeatureModule = {
     popupObserver = null;
 
     gameTileLayer = null;
+    gameVectorLayer = null;
     originalSource = null;
     lastGameRadioValue = null;
   },

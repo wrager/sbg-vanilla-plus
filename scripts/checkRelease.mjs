@@ -2,12 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { assertReleasePr } from './releaseNotes.mjs';
 
-export function checkRelease(directory, tag, assetDirectory) {
+function checkReleaseVersions(directory) {
   const read = (file) => readFileSync(resolve(directory, file), 'utf8');
   const { version } = JSON.parse(read('package.json'));
-  const expectedTag = tag ?? `v${version}`;
-  assert.equal(expectedTag, `v${version}`, 'Release tag must match package.version');
   const lock = JSON.parse(read('package-lock.json'));
   assert.equal(lock.version, version, 'Lockfile version must match package.version');
   assert.equal(
@@ -20,6 +19,27 @@ export function checkRelease(directory, tag, assetDirectory) {
     version,
     'Release Please manifest must match package.version',
   );
+  return version;
+}
+
+function isReleasePullRequest(environment) {
+  if (environment.GITHUB_EVENT_NAME !== 'pull_request') return false;
+  const { pull_request: pull } = JSON.parse(readFileSync(environment.GITHUB_EVENT_PATH, 'utf8'));
+  if (!pull?.head?.repo || !environment.GITHUB_REPOSITORY) return false;
+  try {
+    assertReleasePr(pull, environment.GITHUB_REPOSITORY);
+    return true;
+  } catch (error) {
+    if (error.code === 'ERR_ASSERTION') return false;
+    throw error;
+  }
+}
+
+export function checkRelease(directory, tag, assetDirectory) {
+  const read = (file) => readFileSync(resolve(directory, file), 'utf8');
+  const version = checkReleaseVersions(directory);
+  const expectedTag = tag ?? `v${version}`;
+  assert.equal(expectedTag, `v${version}`, 'Release tag must match package.version');
   assert.equal(
     read('RELEASE_NOTES.md').split(/\r?\n/, 1)[0],
     `# ${expectedTag}`,
@@ -53,6 +73,12 @@ export function checkRelease(directory, tag, assetDirectory) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  checkRelease(process.cwd(), process.argv[2], process.argv[3]);
-  console.log('Release version, notes and requested assets are consistent.');
+  const [tag, assetDirectory] = process.argv.slice(2);
+  if (tag === '--ci' && isReleasePullRequest(process.env)) {
+    checkReleaseVersions(process.cwd());
+    console.log('Release versions are consistent. Prepare release checks the generated notes.');
+  } else {
+    checkRelease(process.cwd(), tag === '--ci' ? undefined : tag, assetDirectory);
+    console.log('Release version, notes and requested assets are consistent.');
+  }
 }

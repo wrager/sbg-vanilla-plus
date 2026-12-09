@@ -17,18 +17,38 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      statuses: write
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       sha: ${{ steps.release.outputs.sha }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 26
+      - name: Check whether the release range changed
+        id: source
+        run: node scripts/releaseNotes.mjs release-source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: ${{ steps.source.outputs.skip }}
+      - name: Refresh release PR
+        run: node scripts/releaseNotes.mjs ensure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          RELEASE_GENERATED_PR: ${{ steps.release.outputs.pr }}
+          RELEASE_PRIOR_DRAFT: ${{ steps.source.outputs.previous }}
 
   publish:
     needs: release-please
@@ -36,6 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     env:
       RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
@@ -43,19 +64,29 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .node-version
           cache: npm
       - run: npm ci
+      - name: Verify prepared release against its PR description
+        run: node scripts/releaseNotes.mjs publish-check "$RELEASE_SHA"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
       - name: Check release notes
         run: node scripts/checkRelease.mjs "$RELEASE_TAG"
       - name: Build release assets
         run: npm run build
       - name: Verify release assets
         run: node scripts/checkRelease.mjs "$RELEASE_TAG" dist/release
+      - name: Recheck manual notes before publishing
+        run: node scripts/releaseNotes.mjs publish-check "$RELEASE_SHA"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
       - name: Publish GitHub Release after uploading assets
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.release-please.outputs.tag_name }}
           target_commitish: ${{ needs.release-please.outputs.sha }}

@@ -10,7 +10,8 @@
       "draft": true,
       "force-tag-creation": true,
       "bump-minor-pre-major": false,
-      "bump-patch-for-minor-pre-major": false
+      "bump-patch-for-minor-pre-major": false,
+      "pull-request-header": ":robot: I have created a release *beep* *boop*\n\nОтредактируйте заметки под заголовком версии. Сохраните ссылку сравнения и служебный текст бота. Используйте разделы \"Возможности\" и \"Исправления\", если для них есть изменения. Укажите все PR группы и существенные условия исправлений. После согласования текста запустите Actions / Prepare release. [Порядок работы](https://github.com/wrager/sbg-vanilla-plus/blob/main/docs/releasing.md)."
     }
   }
 }

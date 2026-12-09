@@ -28,7 +28,7 @@
 - Для инвентаря используй централизованные сущности: `src/core/inventoryTypes.ts`, `src/core/inventoryCache.ts`, `src/core/gameConstants.ts`.
 - Для OL Map используй `src/core/olMap.ts` (`getOlMap`, `findLayerByName`, `createDragPanControl`) вместо локальных хаков.
 - Для цветов темы используй `src/core/themeColors.ts` и CSS custom properties (не хардкодь цвета).
-- Для игровых настроек (`localStorage['settings']`) используй `src/core/gameSettings.ts`: `readGameSetting(key)`, `isGameDarkTheme()` и `isGameCartoDbBaselayer()`. Свой парсер со своим фолбэком не пиши — ключа у игрока может не быть, и дефолты игры знает только этот модуль.
+- Для игровых настроек (`localStorage['settings']`) используй `src/core/gameSettings.ts`: `readGameSetting(key)`, `isGameDarkTheme()` и `supportsDarkGameBaselayer()`. Свой парсер со своим фолбэком не пиши — ключа у игрока может не быть, и дефолты игры знает только этот модуль.
 - В UI-компоновке переноси (reparent) оригинальные интерактивные DOM-узлы, не заменяй их текстовыми копиями.
 
 ## Тесты и качество
@@ -42,4 +42,4 @@
 - Новые модули по умолчанию `defaultEnabled: true` (если явно не сказано иное).
 - При изменении поведения синхронизируй документацию в том же коммите: минимум `README.md`; для нетривиального модуля — его `src/modules/<module>/README.md`.
 - Термины в пользовательских текстах держи по словарю `docs/glossary.md` (например: «СЛ», «ОРПЦ», «точка», «ключ»).
-- Для release notes агрегируй изменения по модулям/фичам, а не пересказом заголовков коммитов (см. [rules.md](rules.md)).
+- Для release notes: разделять «Возможности» и «Исправления», похожие PR объединять в один пункт, писать очень коротко и ссылаться на все PR группы; проверить каждый PR диапазона (см. [rules.md](rules.md)).

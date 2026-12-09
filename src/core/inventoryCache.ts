@@ -34,22 +34,16 @@ export function readFullInventoryReferences(): IInventoryReferenceFull[] {
 }
 
 /**
- * Базовая агрегация per-point по битовой маске флага `f`. Не экспортируется
- * наружу: публичный API ниже (`buildLockedPointGuids`, `buildProtectedPointGuids`)
- * фиксирует доменно-значимые маски, чтобы вызывающий код не передавал сырые
- * биты. Объединение в одной функции исключает класс ошибки рассинхрона guard
- * `item.f === undefined` и фильтра `isInventoryReference` при будущих правках
- * (добавление третьей маски, изменение формата `f`).
- *
- * Принимает `unknown[]` - позволяет передавать сырой `inventory-cache` без
- * предварительной фильтрации; внутренний `isInventoryReference` отсеивает
- * не-рефы и стопки без поля `f`.
+ * Базовая агрегация per-point по битовой маске флага `f`. Не экспортируется:
+ * публичные обёртки фиксируют доменные маски, а единая точка проверки
+ * `typeof item.f !== 'number'` и `isInventoryReference` исключает рассинхрон
+ * между масками (включая `f: null` в SBG 0.7.2 и отсутствие `f` на 0.6.0).
  */
 function buildPointGuidsByFlagMask(items: readonly unknown[], mask: FlagMask): Set<string> {
   const result = new Set<string>();
   for (const item of items) {
     if (!isInventoryReference(item)) continue;
-    if (item.f === undefined) continue;
+    if (typeof item.f !== 'number') continue;
     if ((item.f & mask) === 0) continue;
     result.add(item.l);
   }
@@ -91,18 +85,12 @@ export function buildProtectedPointGuids(items: readonly unknown[]): Set<string>
 }
 
 /**
- * Можно ли полагаться на поле `f` стопок для определения удержания ключей. Поле
- * появилось в SBG 0.6.1; на 0.6.0 его нет ни у одной стопки, и любое удержание
- * через `buildProtectedPointGuids` молча даст пустой Set - удаление пройдёт
- * вслепую. Проверка through `every`: ВСЕ реф-стопки в кэше должны иметь поле
- * `f`. При mix-кэше (часть с `f`, часть без) стопки без `f` отсеиваются в
- * `buildPointGuidsByFlagMask` (`if (item.f === undefined) continue`), и
- * точка с замочком или звёздочкой по своей mix-стопке могла быть удалена.
- * `every` исключает этот класс ошибки целиком, не полагаясь на неявные
- * предположения о поведении сервера.
+ * Можно ли полагаться на поле `f` стопок для защиты ключей. Поле появилось в
+ * SBG 0.6.1 (в 0.7.2 неотмеченные стопки приходят с `f: null`, а не 0); на
+ * 0.6.0 поля нет (`undefined`), и удаление прошло бы вслепую.
  *
- * Возвращает `false` для пустого набора рефов: нет стопок - нет evidence,
- * безопаснее не запускать удаление.
+ * Проверка через `every`: ВСЕ реф-стопки должны иметь поле `f` (число или null),
+ * чтобы исключить удаление на mix-кэше. Для пустого набора рефов возвращает false.
  */
 export function isProtectionFlagSupportAvailable(items: readonly unknown[]): boolean {
   const refStacks = items.filter(isInventoryReference);
@@ -111,18 +99,9 @@ export function isProtectionFlagSupportAvailable(items: readonly unknown[]): boo
 }
 
 /**
- * Аналог buildLockedPointGuids для бита 0 поля `f` - favorite. На точке как
- * правило одна стопка ключей, но если их несколько, fav-флаг любой из них
- * означает «точка в избранном» для UI. См. inventoryTypes:30 и
- * refs/game/script.js:3404 - `is_fav = !!(item?.f & 0b1)`.
+ * Возвращает GUID точек, у которых хотя бы одна стопка ключей помечена
+ * флагом favorite (бит 0 поля `f`).
  */
 export function buildFavoritedPointGuids(items: readonly unknown[]): Set<string> {
-  const favorited = new Set<string>();
-  for (const item of items) {
-    if (!isInventoryReference(item)) continue;
-    if (item.f === undefined) continue;
-    if ((item.f & 0b1) === 0) continue;
-    favorited.add(item.l);
-  }
-  return favorited;
+  return buildPointGuidsByFlagMask(items, MARK_FLAG_BITS.favorite);
 }
