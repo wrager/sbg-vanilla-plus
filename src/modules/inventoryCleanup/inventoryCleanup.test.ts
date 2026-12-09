@@ -9,7 +9,7 @@ import { parseInventoryCache } from './inventoryParser';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { saveCleanupSettings, defaultCleanupSettings } from './cleanupSettings';
-import { inventoryCleanup } from './inventoryCleanup';
+import { inventoryCleanup, uninstallDiscoverFetchHookForTest } from './inventoryCleanup';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { registerModules } from '../../core/moduleRegistry';
 import {
@@ -709,6 +709,44 @@ describe('calculateDeletions', () => {
     const result = calculateDeletions(items, limits);
     expect(result).toEqual([{ guid: 'c1', type: 1, level: 5, amount: 3 }]);
   });
+
+  test('fast mode (SBG 0.7.2): удаляет излишек ключей с f: null и защищает f: 1, 2 и 3', () => {
+    const limits = unlimitedLimits();
+    limits.referencesMode = 'fast';
+    limits.referencesFastLimit = 2;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
+        { g: 'r-fav', t: 3, l: 'p-fav', a: 5, f: 1 },
+        { g: 'r-lock', t: 3, l: 'p-lock', a: 5, f: 2 },
+        { g: 'r-both', t: 3, l: 'p-both', a: 5, f: 3 },
+      ]),
+    );
+    const items = parseInventoryCache();
+    const result = calculateDeletions(items, limits);
+    expect(result).toEqual([
+      { guid: 'r-null', type: 3, level: null, amount: 3, pointGuid: 'p-null' },
+    ]);
+    localStorage.removeItem('inventory-cache');
+  });
+
+  test('fast mode (SBG 0.7.2): блокирует удаление ключей на миксе f: null и f: undefined', () => {
+    const limits = unlimitedLimits();
+    limits.referencesMode = 'fast';
+    limits.referencesFastLimit = 0;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
+        { g: 'r-legacy', t: 3, l: 'p-legacy', a: 3 },
+      ]),
+    );
+    const items = parseInventoryCache();
+    const result = calculateDeletions(items, limits);
+    expect(result).toEqual([]);
+    localStorage.removeItem('inventory-cache');
+  });
 });
 
 // --- formatDeletionSummary ---
@@ -778,66 +816,67 @@ describe('formatDeletionSummary', () => {
 // --- inventoryCleanup module ---
 
 describe('inventoryCleanup module', () => {
-  test('has correct metadata', () => {
-    expect(inventoryCleanup.id).toBe('inventoryCleanup');
-    expect(inventoryCleanup.category).toBe('feature');
-    expect(inventoryCleanup.defaultEnabled).toBe(true);
-    expect(inventoryCleanup.name.ru).toBe('Автоочистка инвентаря');
-    expect(inventoryCleanup.name.en).toBe('Inventory auto-cleanup');
-  });
-
-  test('enable adds click listener and disable removes it', async () => {
-    const addSpy = jest.spyOn(document, 'addEventListener');
-    const removeSpy = jest.spyOn(document, 'removeEventListener');
-
-    await inventoryCleanup.enable();
-    expect(addSpy).toHaveBeenCalledWith('click', expect.any(Function), true);
-
-    await inventoryCleanup.disable();
-    expect(removeSpy).toHaveBeenCalledWith('click', expect.any(Function), true);
-
-    addSpy.mockRestore();
-    removeSpy.mockRestore();
-  });
-
-  test('click on non-action button does not trigger cleanup', () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'some-other-button';
-    document.body.appendChild(button);
-    button.click();
-
-    expect(consoleSpy).not.toHaveBeenCalled();
-
-    void inventoryCleanup.disable();
-    button.remove();
-    consoleSpy.mockRestore();
-  });
-
-  // runCleanup вызывает fetch → нужен мок
   let originalFetch: typeof window.fetch;
   let fetchMock: jest.Mock;
+  let deleteTotalResponse = 100;
+
+  function makeJsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status });
+  }
+
+  function setupInventoryDom(
+    current: number,
+    limit = 3000,
+  ): {
+    invElement: HTMLSpanElement;
+    limElement: HTMLSpanElement;
+  } {
+    const invElement = document.createElement('span');
+    invElement.id = 'self-info__inv';
+    invElement.textContent = String(current);
+    document.body.appendChild(invElement);
+
+    const limElement = document.createElement('span');
+    limElement.id = 'self-info__inv-lim';
+    limElement.textContent = String(limit);
+    document.body.appendChild(limElement);
+
+    return { invElement, limElement };
+  }
 
   beforeEach(() => {
+    deleteTotalResponse = 100;
     originalFetch = window.fetch;
-    fetchMock = jest.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ count: { total: 100 } }),
+    fetchMock = jest.fn((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: deleteTotalResponse } }));
+      }
+      if (url.includes('/api/discover')) {
+        return Promise.resolve(makeJsonResponse({ loot: [] }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
     });
     Object.defineProperty(window, 'fetch', { value: fetchMock, writable: true });
     localStorage.setItem('auth', 'test-token');
   });
 
   afterEach(() => {
+    void inventoryCleanup.disable();
+    uninstallDiscoverFetchHookForTest();
     window.fetch = originalFetch;
-    localStorage.removeItem('auth');
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    registerModules([]);
+    resetFavoritesStoreForTests();
+    document.body.innerHTML = '';
+    localStorage.clear();
   });
 
   async function flushPromises(): Promise<void> {
-    // Несколько тиков, чтобы промис-цепочка runCleanup → deleteInventoryItems → fetch → json
-    // полностью завершилась и finally-блок сбросил cleanupInProgress
+    // Несколько тиков, чтобы промис-цепочка discover -> setItem -> runCleanup -> deleteInventoryItems
+    // полностью завершилась и finally-блок сбросил cleanupInProgress.
     for (let i = 0; i < 10; i++) {
       await new Promise((resolve) => {
         process.nextTick(resolve);
@@ -847,48 +886,72 @@ describe('inventoryCleanup module', () => {
 
   /**
    * Возвращает только вызовы fetch к `/api/inventory` (DELETE), отбрасывая
-   * `/api/settings` (POST), который шлёт `nativeGarbageGuard` на enable.
-   * Эти тесты проверяют логику cleanup и не должны падать из-за побочного
-   * defence-вызова.
+   * `/api/settings` (POST от nativeGarbageGuard) и `/api/discover`.
    */
   function inventoryDeleteCalls(): unknown[][] {
     const calls = fetchMock.mock.calls as unknown[][];
-    return calls.filter((call) => call[0] === '/api/inventory');
+    return calls.filter((call) => {
+      const input = call[0];
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : typeof input === 'object' && input !== null && 'url' in input
+              ? String(input.url)
+              : '';
+      return url.includes('/api/inventory');
+    });
   }
 
-  /** Симулирует запись игрой в inventory-cache после ответа discover */
-  function simulateDiscoverResponse(): void {
-    const cache = localStorage.getItem('inventory-cache') ?? '[]';
-    localStorage.setItem('inventory-cache', cache);
+  /** Симулирует запись игрой в inventory-cache. */
+  function simulateInventoryCacheWrite(items?: unknown[]): void {
+    const value = items ? JSON.stringify(items) : (localStorage.getItem('inventory-cache') ?? '[]');
+    localStorage.setItem('inventory-cache', value);
   }
 
-  test('click on discover triggers cleanup when inventory is near limit', async () => {
+  /** Симулирует игровой POST /api/discover и последующую запись inventory-cache. */
+  async function simulateDiscoverAndCacheWrite(
+    url: RequestInfo | URL = '/api/discover',
+    init: RequestInit = { method: 'post', body: JSON.stringify({ guid: 'p1', wish: 0 }) },
+  ): Promise<void> {
+    await window.fetch(url, init);
+    simulateInventoryCacheWrite();
+  }
+
+  test('has correct metadata', () => {
+    expect(inventoryCleanup.id).toBe('inventoryCleanup');
+    expect(inventoryCleanup.category).toBe('feature');
+    expect(inventoryCleanup.defaultEnabled).toBe(true);
+    expect(inventoryCleanup.name.ru).toBe('Автоочистка инвентаря');
+    expect(inventoryCleanup.name.en).toBe('Inventory auto-cleanup');
+  });
+
+  test('init не ставит fetch-хук, первый enable ставит его один раз, повторный enable не оборачивает заново', () => {
+    const fetchBefore = window.fetch;
+    void inventoryCleanup.init();
+    expect(window.fetch).toBe(fetchBefore);
+
+    void inventoryCleanup.enable();
+    const patchedFetch = window.fetch;
+    expect(patchedFetch).not.toBe(fetchBefore);
+
+    void inventoryCleanup.disable();
+    void inventoryCleanup.enable();
+    expect(window.fetch).toBe(patchedFetch);
+  });
+
+  test('POST /api/discover triggers cleanup when inventory is near limit', async () => {
     const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
+    const { invElement } = setupInventoryDom(2950, 3000);
 
     const settings = defaultCleanupSettings();
     settings.limits.cores[5] = 0;
     saveCleanupSettings(settings);
-
     localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
 
     void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
+    await simulateDiscoverAndCacheWrite();
     await flushPromises();
 
     expect(consoleSpy).toHaveBeenCalledWith(
@@ -899,397 +962,495 @@ describe('inventoryCleanup module', () => {
     const toast = document.querySelector('.svp-toast');
     expect(toast).not.toBeNull();
     expect(toast?.textContent).toContain('Co5 ×8');
-
     expect(invElement.textContent).toBe('100');
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    toast?.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
   });
 
   test('updates DOM inventory count after successful cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ count: { total: 2942 } }),
-    });
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
+    jest.spyOn(console, 'log').mockImplementation();
+    deleteTotalResponse = 2942;
+    const { invElement } = setupInventoryDom(2950, 3000);
 
     const settings = defaultCleanupSettings();
     settings.limits.cores[5] = 0;
     saveCleanupSettings(settings);
-
     localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
 
     void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
+    await simulateDiscoverAndCacheWrite();
     await flushPromises();
 
     expect(invElement.textContent).toBe('2942');
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    document.querySelector('.svp-toast')?.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
   });
 
-  test('no cleanup when discover button is disabled', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
+  test('POST /api/discover in uppercase and with query params triggers cleanup', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
 
     const settings = defaultCleanupSettings();
     settings.limits.cores[5] = 0;
     saveCleanupSettings(settings);
-
     localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
 
     void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    button.disabled = true;
-    document.body.appendChild(button);
-    button.click();
-
-    await flushPromises();
-
-    expect(consoleSpy).not.toHaveBeenCalled();
-    expect(inventoryDeleteCalls()).toHaveLength(0);
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('click on discover does not trigger cleanup when inventory has space', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '100';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(consoleSpy).not.toHaveBeenCalled();
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    consoleSpy.mockRestore();
-  });
-
-  test('click on deploy does not trigger cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'deploy';
-    document.body.appendChild(button);
-    button.click();
-    // Запись в inventory-cache без предшествующего клика по discover не должна вызвать очистку
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(consoleSpy).not.toHaveBeenCalled();
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('click on child of discover button triggers cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2960';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[1] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 1, a: 3 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    const span = document.createElement('span');
-    span.textContent = 'Изучить';
-    button.appendChild(span);
-    document.body.appendChild(button);
-
-    span.click();
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Удалить'), expect.any(Array));
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('click on discover-mod (no-key) triggers cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.classList.add('discover-mod');
-    button.dataset['wish'] = '2';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Удалить'),
-      expect.arrayContaining([expect.objectContaining({ guid: 'c1', amount: 8 })]),
-    );
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    document.querySelector('.svp-toast')?.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('click on discover-mod (key-only) triggers cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.classList.add('discover-mod');
-    button.dataset['wish'] = '3';
-    document.body.appendChild(button);
-    button.click();
-    simulateDiscoverResponse();
-
-    await flushPromises();
-
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Удалить'),
-      expect.arrayContaining([expect.objectContaining({ guid: 'c1', amount: 8 })]),
-    );
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    document.querySelector('.svp-toast')?.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('click on discover without inventory-cache update does not trigger cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-    button.click();
-    // Не вызываем simulateDiscoverResponse — сервер не ответил
-
-    await flushPromises();
-
-    expect(consoleSpy).not.toHaveBeenCalled();
-    expect(inventoryDeleteCalls()).toHaveLength(0);
-
-    void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    consoleSpy.mockRestore();
-  });
-
-  test('concurrent clicks do not trigger duplicate cleanup', async () => {
-    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-
-    const invElement = document.createElement('span');
-    invElement.id = 'self-info__inv';
-    invElement.textContent = '2950';
-    document.body.appendChild(invElement);
-
-    const limElement = document.createElement('span');
-    limElement.id = 'self-info__inv-lim';
-    limElement.textContent = '3000';
-    document.body.appendChild(limElement);
-
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    saveCleanupSettings(settings);
-
-    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
-    localStorage.setItem('auth', 'test-token');
-
-    void inventoryCleanup.enable();
-
-    const button = document.createElement('button');
-    button.id = 'discover';
-    document.body.appendChild(button);
-
-    button.click();
-    simulateDiscoverResponse();
-    button.click();
-    simulateDiscoverResponse();
-
+    await simulateDiscoverAndCacheWrite(new URL('https://sbg-game.ru/api/discover?v=1'), {
+      method: 'POST',
+      body: JSON.stringify({ guid: 'p1', wish: 2 }),
+    });
     await flushPromises();
 
     expect(inventoryDeleteCalls()).toHaveLength(1);
+  });
 
+  test('POST /api/discover does not trigger cleanup when inventory has space', async () => {
+    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(100, 3000);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(consoleSpy).not.toHaveBeenCalled();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('GET /api/discover and POST /api/draw do not trigger cleanup', async () => {
+    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'get' });
+    simulateInventoryCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    await window.fetch('/api/draw', { method: 'post', body: JSON.stringify({}) });
+    simulateInventoryCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    await window.fetch('/api/deploy', { method: 'post', body: JSON.stringify({}) });
+    simulateInventoryCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    expect(consoleSpy).not.toHaveBeenCalled();
+  });
+
+  test('POST /api/discover without inventory-cache write does not trigger cleanup', async () => {
+    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    await flushPromises();
+
+    expect(consoleSpy).not.toHaveBeenCalled();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('concurrent discovers do not trigger duplicate cleanup', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+
+    await simulateDiscoverAndCacheWrite();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+  });
+
+  test('сетевой сбой POST /api/discover не оставляет discoverPending залипшим', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) return Promise.reject(new Error('network down'));
+      return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+    });
+
+    void inventoryCleanup.enable();
+
+    await expect(
+      window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) }),
+    ).rejects.toThrow('network down');
+    await flushPromises();
+
+    // Последующая запись inventory-cache от рисования или сумки не должна запускать очистку.
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test.each([400, 429, 500])(
+    'HTTP %i на POST /api/discover не запускает очистку при последующем setItem',
+    async (status) => {
+      jest.spyOn(console, 'log').mockImplementation();
+      setupInventoryDom(2950, 3000);
+
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      saveCleanupSettings(settings);
+      localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/api/discover'))
+          return Promise.resolve(makeJsonResponse({ error: 'fail' }, status));
+        return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+      });
+
+      void inventoryCleanup.enable();
+
+      await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+      await flushPromises();
+
+      simulateInventoryCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(0);
+    },
+  );
+
+  test('HTTP 200 с { error } на POST /api/discover сбрасывает discoverPending', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) {
+        return Promise.resolve(makeJsonResponse({ error: 'Cooldown active' }, 200));
+      }
+      return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    // Игровая apiSend тоже ждёт response.json() перед проверкой error.
+    await flushPromises();
+
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('HTTP 200 с не-JSON телом на POST /api/discover сбрасывает discoverPending', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) {
+        return Promise.resolve(new Response('<html>bad gateway</html>', { status: 200 }));
+      }
+      return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    await flushPromises();
+
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('HTTP 200 с не-объектным JSON (null) на POST /api/discover сбрасывает discoverPending', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) {
+        return Promise.resolve(new Response('null', { status: 200 }));
+      }
+      return Promise.resolve(makeJsonResponse({ count: { total: 100 } }));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    await flushPromises();
+
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('успешный POST /api/discover без записи inventory-cache сбрасывает discoverPending по таймеру', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Истёк страховочный таймер ожидания записи inventory-cache.
+    jest.advanceTimersByTime(1000);
+
+    simulateInventoryCacheWrite();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('disable() отменяет ожидание в полёте, а повторный enable() снова работает', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    const deferredDiscover: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    let hangNextDiscover = true;
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover') && hangNextDiscover) {
+        hangNextDiscover = false;
+        return new Promise<Response>((resolve) => {
+          deferredDiscover.resolve = resolve;
+        });
+      }
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: deleteTotalResponse } }));
+      }
+      if (url.includes('/api/discover')) {
+        return Promise.resolve(makeJsonResponse({ loot: [] }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+
+    void inventoryCleanup.enable();
+
+    const pendingDiscover = window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'p1' }),
+    });
     void inventoryCleanup.disable();
-    invElement.remove();
-    limElement.remove();
-    button.remove();
-    localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('svp_inventoryCleanup');
-    localStorage.removeItem('auth');
-    consoleSpy.mockRestore();
+    if (!deferredDiscover.resolve) throw new Error('deferredDiscover.resolve was not assigned');
+    deferredDiscover.resolve(makeJsonResponse({ loot: [] }));
+    await pendingDiscover;
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    // Повторное включение восстанавливает работу хука и очистку.
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+  });
+
+  test('disable() после ответа discover сбрасывает discoverPending и при повторном enable() setItem не запускает очистку', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post', body: JSON.stringify({ guid: 'p1' }) });
+    await flushPromises();
+    void inventoryCleanup.disable();
+
+    // Повторно включаем модуль: ожидание старого discover должно быть сброшено.
+    void inventoryCleanup.enable();
+    simulateInventoryCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+  });
+
+  test('ошибка при разборе ответа discover логируется один раз за enable и не ломает следующие вызовы', async () => {
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
+    jest.spyOn(console, 'log').mockImplementation();
+    setupInventoryDom(2950, 3000);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    const brokenResponse = Object.assign(new Response('{}', { status: 200 }), {
+      clone: () => {
+        throw new Error('clone failed');
+      },
+    });
+
+    let discoverAttempt = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/discover')) {
+        discoverAttempt++;
+        if (discoverAttempt <= 2) return Promise.resolve(brokenResponse);
+        return Promise.resolve(makeJsonResponse({ loot: [] }));
+      }
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(makeJsonResponse({ count: { total: 2942 } }));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', { method: 'post' });
+    await flushPromises();
+    // При ошибке clone() discoverPending не остаётся взведённым.
+    simulateInventoryCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+
+    await window.fetch('/api/discover', { method: 'post' });
+    await flushPromises();
+
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[SVP inventoryCleanup]'),
+      expect.any(Error),
+    );
+
+    // Третий вызов с нормальным ответом по-прежнему запускает очистку.
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+  });
+
+  test('e2e SBG 0.7.2: очистка после POST /api/discover удаляет ядра и f: null ключи, сохраняет f: 1/3 и t=4/6 и обновляет #i-ref', async () => {
+    jest.spyOn(console, 'log').mockImplementation();
+    deleteTotalResponse = 2940;
+    const { invElement } = setupInventoryDom(2955, 3000);
+
+    // Открытый попап точки p-open, у которой часть ключей будет удалена.
+    const popup = document.createElement('div');
+    popup.className = 'info popup';
+    popup.dataset.guid = 'p-open';
+    const refSpan = document.createElement('span');
+    refSpan.id = 'i-ref';
+    refSpan.textContent = 'КЛЮЧ 5/100';
+    refSpan.setAttribute('data-has', '1');
+    popup.appendChild(refSpan);
+    document.body.appendChild(popup);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 2;
+    saveCleanupSettings(settings);
+
+    const initialCache = [
+      { g: 'c5', t: 1, l: 5, a: 7 },
+      { g: 'k3', t: 2, l: 3, a: 4 },
+      { g: 'r-open', t: 3, l: 'p-open', a: 5, f: null, c: [55.7, 37.6], ti: 'Open Point' },
+      { g: 'r-fav', t: 3, l: 'p-fav', a: 6, f: 1, c: [55.8, 37.7], ti: 'Fav Point' },
+      { g: 'r-both', t: 3, l: 'p-both', a: 6, f: 3, c: [55.9, 37.8], ti: 'Both Point' },
+      { g: 'b1', t: 4, l: 0, a: 2 },
+      { g: 'sp6', t: 6, l: 1, a: 3, extra: 'sbg-072' },
+    ];
+
+    void inventoryCleanup.enable();
+
+    await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'p-open', wish: 0 }),
+    });
+    simulateInventoryCacheWrite(initialCache);
+    await flushPromises();
+
+    const deleteCalls = inventoryDeleteCalls();
+    expect(deleteCalls).toHaveLength(2);
+    const payloads = deleteCalls.map(
+      (call) =>
+        JSON.parse((call[1] as { body: string }).body) as {
+          selection: Record<string, number>;
+          tab: number;
+        },
+    );
+    expect(payloads).toEqual([
+      { selection: { c5: 5 }, tab: 1 },
+      { selection: { 'r-open': 3 }, tab: 3 },
+    ]);
+
+    const updatedCache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as unknown[];
+    expect(updatedCache).toEqual([
+      { g: 'c5', t: 1, l: 5, a: 2 },
+      { g: 'k3', t: 2, l: 3, a: 4 },
+      { g: 'r-open', t: 3, l: 'p-open', a: 2, f: null, c: [55.7, 37.6], ti: 'Open Point' },
+      { g: 'r-fav', t: 3, l: 'p-fav', a: 6, f: 1, c: [55.8, 37.7], ti: 'Fav Point' },
+      { g: 'r-both', t: 3, l: 'p-both', a: 6, f: 3, c: [55.9, 37.8], ti: 'Both Point' },
+      { g: 'b1', t: 4, l: 0, a: 2 },
+      { g: 'sp6', t: 6, l: 1, a: 3, extra: 'sbg-072' },
+    ]);
+
+    expect(invElement.textContent).toBe('2940');
+    expect(refSpan.textContent).toBe('КЛЮЧ 2/100');
+    expect(refSpan.getAttribute('data-has')).toBe('1');
   });
 
   // Регрессия на гонку snapshot: bootstrap.initModules запускает init модулей
@@ -1299,8 +1460,8 @@ describe('inventoryCleanup module', () => {
   // favoritesMigration в status='ready' и реальный favoritesStore с
   // snapshotLoaded=false (resetForTests сбрасывает в false).
   describe('snapshot race: legacy SVP/CUI-favorites не теряются до загрузки IDB', () => {
-    test('snapshot не готов и модуль миграции активен — рефы не удаляются', async () => {
-      const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    test('snapshot не готов и модуль миграции активен - рефы не удаляются', async () => {
+      jest.spyOn(console, 'log').mockImplementation();
 
       // favoritesMigration зарегистрирован, status='ready', settings разрешают.
       registerModules([
@@ -1318,16 +1479,7 @@ describe('inventoryCleanup module', () => {
       ]);
       // Snapshot нарочно не загружен: resetForTests ставит snapshotLoaded=false.
       resetFavoritesStoreForTests();
-
-      const invElement = document.createElement('span');
-      invElement.id = 'self-info__inv';
-      invElement.textContent = '2950';
-      document.body.appendChild(invElement);
-
-      const limElement = document.createElement('span');
-      limElement.id = 'self-info__inv-lim';
-      limElement.textContent = '3000';
-      document.body.appendChild(limElement);
+      setupInventoryDom(2950, 3000);
 
       const settings = defaultCleanupSettings();
       settings.limits.referencesMode = 'fast';
@@ -1344,31 +1496,16 @@ describe('inventoryCleanup module', () => {
       );
 
       void inventoryCleanup.enable();
-
-      const button = document.createElement('button');
-      button.id = 'discover';
-      document.body.appendChild(button);
-      button.click();
-      simulateDiscoverResponse();
-
+      await simulateDiscoverAndCacheWrite();
       await flushPromises();
 
       // DELETE к /api/inventory вообще не отправлялся (cores/cats нет, ключи
       // заблокированы snapshot-guard'ом).
       expect(inventoryDeleteCalls()).toHaveLength(0);
-
-      void inventoryCleanup.disable();
-      registerModules([]);
-      invElement.remove();
-      limElement.remove();
-      button.remove();
-      localStorage.removeItem('inventory-cache');
-      localStorage.removeItem('svp_inventoryCleanup');
-      consoleSpy.mockRestore();
     });
 
-    test('snapshot готов, легаси-список пуст — рефы удаляются по обычным лимитам', async () => {
-      const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    test('snapshot готов, легаси-список пуст - рефы удаляются по обычным лимитам', async () => {
+      jest.spyOn(console, 'log').mockImplementation();
 
       registerModules([
         {
@@ -1386,16 +1523,7 @@ describe('inventoryCleanup module', () => {
       // Имитируем успешный loadFavorites с пустой IDB (новый юзер).
       resetFavoritesStoreForTests();
       await loadFavorites();
-
-      const invElement = document.createElement('span');
-      invElement.id = 'self-info__inv';
-      invElement.textContent = '2950';
-      document.body.appendChild(invElement);
-
-      const limElement = document.createElement('span');
-      limElement.id = 'self-info__inv-lim';
-      limElement.textContent = '3000';
-      document.body.appendChild(limElement);
+      setupInventoryDom(2950, 3000);
 
       const settings = defaultCleanupSettings();
       settings.limits.referencesMode = 'fast';
@@ -1411,36 +1539,15 @@ describe('inventoryCleanup module', () => {
       );
 
       void inventoryCleanup.enable();
-
-      const button = document.createElement('button');
-      button.id = 'discover';
-      document.body.appendChild(button);
-      button.click();
-      simulateDiscoverResponse();
-
+      await simulateDiscoverAndCacheWrite();
       await flushPromises();
 
-      // Snapshot готов и пуст — guard не срабатывает, удаление ключей идёт.
+      // Snapshot готов и пуст - guard не срабатывает, удаление ключей идёт.
       expect(inventoryDeleteCalls().length).toBeGreaterThan(0);
-
-      void inventoryCleanup.disable();
-      registerModules([]);
-      resetFavoritesStoreForTests();
-      invElement.remove();
-      limElement.remove();
-      button.remove();
-      localStorage.removeItem('inventory-cache');
-      localStorage.removeItem('svp_inventoryCleanup');
-      consoleSpy.mockRestore();
     });
 
-    test('lock-migration-done выставлен → cleanup ключей не блокируется даже при непустом legacy', async () => {
-      // После успешной миграции в native lock пользователь подтвердил, что
-      // защиту обеспечивает нативный lock-флаг. Legacy-список становится
-      // архивом, не должен влиять на cleanup. Это тот самый сценарий, который
-      // ломал прежнюю логику ("Run favorites migration first" после успешной
-      // миграции, потому что IDB остался непустым).
-      const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+    test('lock-migration-done выставлен - cleanup ключей не блокируется даже при непустом legacy', async () => {
+      jest.spyOn(console, 'log').mockImplementation();
 
       registerModules([
         {
@@ -1461,68 +1568,28 @@ describe('inventoryCleanup module', () => {
       await loadFavorites();
       // Пользователь подтвердил миграцию через успешный Mark as locked.
       setLockMigrationDone();
-
-      const invElement = document.createElement('span');
-      invElement.id = 'self-info__inv';
-      invElement.textContent = '2950';
-      document.body.appendChild(invElement);
-
-      const limElement = document.createElement('span');
-      limElement.id = 'self-info__inv-lim';
-      limElement.textContent = '3000';
-      document.body.appendChild(limElement);
+      setupInventoryDom(2950, 3000);
 
       const settings = defaultCleanupSettings();
       settings.limits.referencesMode = 'fast';
       settings.limits.referencesFastLimit = 1;
       saveCleanupSettings(settings);
 
-      // Кэш с lock-поддержкой, точка p1 НЕ locked нативно (но мы доверяем
-      // флагу: пользователь сказал "миграция сделана", дальше его выбор).
-      // Точка p2 не в legacy и не locked, должна быть удалена.
       localStorage.setItem(
         'inventory-cache',
         JSON.stringify([{ g: 'r2', t: 3, l: 'p2', a: 5, f: 0 }]),
       );
 
       void inventoryCleanup.enable();
-
-      const button = document.createElement('button');
-      button.id = 'discover';
-      document.body.appendChild(button);
-      button.click();
-      simulateDiscoverResponse();
-
+      await simulateDiscoverAndCacheWrite();
       await flushPromises();
 
       // Удаление ключей идёт - lock-migration-done снимает блок legacy.
       expect(inventoryDeleteCalls().length).toBeGreaterThan(0);
-
-      void inventoryCleanup.disable();
-      registerModules([]);
-      resetFavoritesStoreForTests();
-      invElement.remove();
-      limElement.remove();
-      button.remove();
-      localStorage.removeItem('inventory-cache');
-      localStorage.removeItem('svp_inventoryCleanup');
-      consoleSpy.mockRestore();
     });
 
     test('lock-migration-done выставлен: native lock-флаг ВСЁ РАВНО удерживает стопку от удаления', async () => {
-      // Документированная семантика lock-migration-done: после миграции
-      // удержание переходит на нативный lock/favorite-флаг; legacy-список
-      // становится архивом. Это значит, что для конкретной стопки с f=0b10
-      // удержание обеспечивается через buildProtectedPointGuids в
-      // calculateDeletions (отфильтровывается до подсчёта) и через final
-      // guard в deleteInventoryItems (блокирует, если что-то прошло).
-      //
-      // Без этого теста инвариант "флаг lock-migration-done не подавляет
-      // нативный lock/favorite" формализован только в комментариях. Если кто-то
-      // изменит calculateDeletions так, чтобы при флаге=true пропускать
-      // фильтр по protectedPointGuids, тесты выше (про unblock) останутся
-      // зелёными - там точка без замочка и звёздочки в кэше.
-      const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+      jest.spyOn(console, 'log').mockImplementation();
 
       registerModules([
         {
@@ -1540,16 +1607,7 @@ describe('inventoryCleanup module', () => {
       resetFavoritesStoreForTests();
       await loadFavorites();
       setLockMigrationDone();
-
-      const invElement = document.createElement('span');
-      invElement.id = 'self-info__inv';
-      invElement.textContent = '2950';
-      document.body.appendChild(invElement);
-
-      const limElement = document.createElement('span');
-      limElement.id = 'self-info__inv-lim';
-      limElement.textContent = '3000';
-      document.body.appendChild(limElement);
+      setupInventoryDom(2950, 3000);
 
       const settings = defaultCleanupSettings();
       settings.limits.referencesMode = 'fast';
@@ -1567,19 +1625,13 @@ describe('inventoryCleanup module', () => {
       );
 
       void inventoryCleanup.enable();
-
-      const button = document.createElement('button');
-      button.id = 'discover';
-      document.body.appendChild(button);
-      button.click();
-      simulateDiscoverResponse();
-
+      await simulateDiscoverAndCacheWrite();
       await flushPromises();
 
       // Удаление должно пройти, но ТОЛЬКО для p-free.
       const calls = inventoryDeleteCalls();
       expect(calls.length).toBeGreaterThan(0);
-      // Тело каждого fetch'а DELETE содержит selection с guid'ами стопок.
+      // Тело каждого fetch DELETE содержит selection с guid стопок.
       // r-locked в selection быть не должно ни в одном вызове.
       for (const call of calls) {
         const init = call[1];
@@ -1588,16 +1640,6 @@ describe('inventoryCleanup module', () => {
         if (typeof body !== 'string') continue;
         expect(body).not.toContain('r-locked');
       }
-
-      void inventoryCleanup.disable();
-      registerModules([]);
-      resetFavoritesStoreForTests();
-      invElement.remove();
-      limElement.remove();
-      button.remove();
-      localStorage.removeItem('inventory-cache');
-      localStorage.removeItem('svp_inventoryCleanup');
-      consoleSpy.mockRestore();
     });
   });
 });

@@ -72,6 +72,18 @@ describe('readInventoryReferences', () => {
   it('returns empty array when cache is empty', () => {
     expect(readInventoryReferences()).toEqual([]);
   });
+
+  it('includes references with f: null', () => {
+    const items = [
+      { g: 'ref-null', t: ITEM_TYPE_REFERENCE, l: 'point-a', a: 2, f: null },
+      { g: 'ref-locked', t: ITEM_TYPE_REFERENCE, l: 'point-b', a: 3, f: 2 },
+    ];
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(items));
+
+    const result = readInventoryReferences();
+    expect(result).toHaveLength(2);
+    expect(result.map((item) => item.g)).toEqual(['ref-null', 'ref-locked']);
+  });
 });
 
 describe('readFullInventoryReferences', () => {
@@ -92,6 +104,26 @@ describe('readFullInventoryReferences', () => {
     const items = [{ g: 'ref1', t: ITEM_TYPE_REFERENCE, l: 'point-a', a: 2 }];
     localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(items));
     expect(readFullInventoryReferences()).toEqual([]);
+  });
+
+  it('includes full references with f: null', () => {
+    const items = [
+      {
+        g: 'ref-null',
+        t: ITEM_TYPE_REFERENCE,
+        l: 'point-a',
+        a: 4,
+        c: [55.7, 37.6],
+        ti: 'Point Null',
+        f: null,
+      },
+    ];
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(items));
+
+    const result = readFullInventoryReferences();
+    expect(result).toHaveLength(1);
+    expect(result[0].g).toBe('ref-null');
+    expect(result[0].f).toBeNull();
   });
 });
 
@@ -140,6 +172,16 @@ describe('buildLockedPointGuids', () => {
     const items = [ref('stack-a', 'p1', 3, 0b10), ref('stack-b', 'p1', 2, 0)];
     expect([...buildLockedPointGuids(items)]).toEqual(['p1']);
   });
+
+  it('skips f: null and collects f: 2 and f: 3', () => {
+    const items = [
+      { g: 'r-null', t: ITEM_TYPE_REFERENCE, l: 'p-null', a: 2, f: null },
+      { g: 'r-fav', t: ITEM_TYPE_REFERENCE, l: 'p-fav', a: 2, f: 1 },
+      { g: 'r-lock', t: ITEM_TYPE_REFERENCE, l: 'p-lock', a: 2, f: 2 },
+      { g: 'r-both', t: ITEM_TYPE_REFERENCE, l: 'p-both', a: 2, f: 3 },
+    ];
+    expect(buildLockedPointGuids(items)).toEqual(new Set(['p-lock', 'p-both']));
+  });
 });
 
 describe('buildFavoritedPointGuids', () => {
@@ -178,6 +220,16 @@ describe('buildFavoritedPointGuids', () => {
       { g: 'r2', t: ITEM_TYPE_REFERENCE, l: 'point-a', a: 3, f: 0b01 },
     ];
     expect(buildFavoritedPointGuids(items)).toEqual(new Set(['point-a']));
+  });
+
+  it('skips f: null and collects f: 1 and f: 3', () => {
+    const items = [
+      { g: 'r-null', t: ITEM_TYPE_REFERENCE, l: 'p-null', a: 2, f: null },
+      { g: 'r-fav', t: ITEM_TYPE_REFERENCE, l: 'p-fav', a: 2, f: 1 },
+      { g: 'r-lock', t: ITEM_TYPE_REFERENCE, l: 'p-lock', a: 2, f: 2 },
+      { g: 'r-both', t: ITEM_TYPE_REFERENCE, l: 'p-both', a: 2, f: 3 },
+    ];
+    expect(buildFavoritedPointGuids(items)).toEqual(new Set(['p-fav', 'p-both']));
   });
 });
 
@@ -239,6 +291,16 @@ describe('buildProtectedPointGuids', () => {
     const core = { g: 'c1', t: ITEM_TYPE_CORE, l: 5, a: 10, f: 0b11 };
     expect(buildProtectedPointGuids([core]).size).toBe(0);
   });
+
+  test('skips f: null and collects f: 1, 2, 3', () => {
+    const items = [
+      { g: 'r-null', t: ITEM_TYPE_REFERENCE, l: 'p-null', a: 2, f: null },
+      { g: 'r-fav', t: ITEM_TYPE_REFERENCE, l: 'p-fav', a: 2, f: 1 },
+      { g: 'r-lock', t: ITEM_TYPE_REFERENCE, l: 'p-lock', a: 2, f: 2 },
+      { g: 'r-both', t: ITEM_TYPE_REFERENCE, l: 'p-both', a: 2, f: 3 },
+    ];
+    expect(buildProtectedPointGuids(items)).toEqual(new Set(['p-fav', 'p-lock', 'p-both']));
+  });
 });
 
 describe('isProtectionFlagSupportAvailable', () => {
@@ -264,5 +326,31 @@ describe('isProtectionFlagSupportAvailable', () => {
   test('ignores non-refs when counting: set without ref stacks -> false', () => {
     const core = { g: 'c1', t: ITEM_TYPE_CORE, l: 1, a: 10, f: 0b11 };
     expect(isProtectionFlagSupportAvailable([core])).toBe(false);
+  });
+
+  test('all stacks with f: null (SBG 0.7.2): true', () => {
+    const items = [
+      { g: 's1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 5, f: null },
+      { g: 's2', t: ITEM_TYPE_REFERENCE, l: 'p2', a: 3, f: null },
+    ];
+    expect(isProtectionFlagSupportAvailable(items)).toBe(true);
+  });
+
+  test('mix f: null + f: 1/2/3 (SBG 0.7.2): true', () => {
+    const items = [
+      { g: 's1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 5, f: null },
+      { g: 's2', t: ITEM_TYPE_REFERENCE, l: 'p2', a: 3, f: 1 },
+      { g: 's3', t: ITEM_TYPE_REFERENCE, l: 'p3', a: 2, f: 2 },
+      { g: 's4', t: ITEM_TYPE_REFERENCE, l: 'p4', a: 1, f: 3 },
+    ];
+    expect(isProtectionFlagSupportAvailable(items)).toBe(true);
+  });
+
+  test('mix f: null + missing f (undefined): false', () => {
+    const items = [
+      { g: 's1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 5, f: null },
+      { g: 's2', t: ITEM_TYPE_REFERENCE, l: 'p2', a: 3 },
+    ];
+    expect(isProtectionFlagSupportAvailable(items)).toBe(false);
   });
 });
