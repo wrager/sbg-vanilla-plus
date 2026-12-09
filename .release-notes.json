@@ -1,0 +1,10 @@
+{
+  "schema": 2,
+  "repository": "wrager/sbg-vanilla-plus",
+  "pullRequest": 69,
+  "sourceHeadSha": "656289784844cf05935a801967f5a83d953e4e54",
+  "baseSha": "f29d41a295196dcab2524c958a3715a82683ccd0",
+  "version": "0.15.2",
+  "notesSha256": "760abac410c10a390f94ab3fcb18f8694841ab24bf449a9975db5ac05df1ea2e",
+  "contentSha256": "baabaddbc41994572990838e5362974cdd5ecd2abe1592e18f62f4fff1539c3d"
+}
