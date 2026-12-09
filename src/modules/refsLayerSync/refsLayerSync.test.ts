@@ -10,7 +10,36 @@ jest.mock('../../core/refsHighlightSync', () => ({
 
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 
-const mockSync = syncRefsCountForPoints as jest.MockedFunction<typeof syncRefsCountForPoints>;
+const mockSync = jest.mocked(syncRefsCountForPoints);
+
+async function flushMicrotasks(): Promise<void> {
+  for (let step = 0; step < 6; step++) {
+    await Promise.resolve();
+  }
+}
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+interface IDeferredBody {
+  response: Response;
+  cloned: Response;
+  resolve: (value: unknown) => void;
+}
+
+function makeDeferredBodyResponse(): IDeferredBody {
+  let resolveBody: (value: unknown) => void = () => undefined;
+  const bodyPromise = new Promise<unknown>((resolve) => {
+    resolveBody = resolve;
+  });
+  const response = makeJsonResponse({});
+  const cloned = makeJsonResponse({});
+  jest.spyOn(response, 'json').mockReturnValue(bodyPromise);
+  jest.spyOn(cloned, 'json').mockReturnValue(bodyPromise);
+  jest.spyOn(response, 'clone').mockReturnValue(cloned);
+  return { response, cloned, resolve: resolveBody };
+}
 
 describe('refsLayerSync', () => {
   let origFetch: typeof window.fetch | undefined;
@@ -18,7 +47,9 @@ describe('refsLayerSync', () => {
   beforeEach(() => {
     jest.useFakeTimers();
     origFetch = window.fetch;
-    mockSync.mockClear();
+    localStorage.clear();
+    mockSync.mockReset();
+    mockSync.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -29,65 +60,201 @@ describe('refsLayerSync', () => {
     jest.restoreAllMocks();
   });
 
-  function makeOkResponse(): Response {
-    return { ok: true, status: 200 } as unknown as Response;
-  }
-
-  /** Discover с прокруткой тиков then-цепочки, таймера детекции и catch на sync. */
-  async function discoverPoint(guid: string): Promise<void> {
+  async function discoverPoint(guid: string, method = 'POST'): Promise<void> {
     await window.fetch('/api/discover', {
-      method: 'POST',
+      method,
       body: JSON.stringify({ guid }),
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    jest.advanceTimersByTime(100);
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
   }
 
-  test('happy path: discover -> setTimeout(100ms) -> syncRefsCountForPoints вызван с targetGuid', async () => {
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
-    installDiscoverFetchHook();
-    void refsLayerSync.enable();
-
-    await window.fetch('/api/discover', {
-      method: 'POST',
-      body: JSON.stringify({ position: [0, 0], guid: 'point-a', wish: 0 }),
-    });
-    // Микро-тики для then-цепочки.
-    await Promise.resolve();
-    await Promise.resolve();
-
-    // До истечения DETECTION_DELAY_MS - sync не вызван.
-    expect(mockSync).not.toHaveBeenCalled();
-    // После истечения - вызван с targetGuid.
+  async function discoverPointAndDrainTimers(guid: string, method = 'POST'): Promise<void> {
+    await discoverPoint(guid, method);
     jest.advanceTimersByTime(100);
-    expect(mockSync).toHaveBeenCalledTimes(1);
-    expect(mockSync).toHaveBeenCalledWith(['point-a']);
-  });
+    await flushMicrotasks();
+  }
 
-  test('disable между response и тиком таймера: sync не вызывается', async () => {
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+  test('happy path: POST и post /api/discover вызывают syncRefsCountForPoints после чтения тела', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
-    await window.fetch('/api/discover', {
+    const firstResponse = await window.fetch('/api/discover', {
       method: 'POST',
       body: JSON.stringify({ guid: 'point-a' }),
     });
-    await Promise.resolve();
-    await Promise.resolve();
+    // Игра должна по-прежнему суметь прочитать исходное тело ответа.
+    await expect(firstResponse.json()).resolves.toEqual({ loot: [] });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
 
-    // Disable до тика таймера.
-    void refsLayerSync.disable();
+    await discoverPoint('point-b', 'post');
+
+    expect(mockSync).toHaveBeenCalledTimes(2);
+    expect(mockSync).toHaveBeenNthCalledWith(1, ['point-a']);
+    expect(mockSync).toHaveBeenNthCalledWith(2, ['point-b']);
+  });
+
+  test('медленная доставка тела (500ms): sync ждёт окончания json() и видит свежий кэш', async () => {
+    const deferred = makeDeferredBodyResponse();
+    window.fetch = jest.fn(() => {
+      setTimeout(() => {
+        deferred.resolve({ loot: [] });
+      }, 500);
+      return Promise.resolve(deferred.response);
+    });
+    localStorage.setItem('inventory-cache', 'stale');
+
+    let cacheSeenBySync: string | null = null;
+    mockSync.mockImplementationOnce(() => {
+      cacheSeenBySync = localStorage.getItem('inventory-cache');
+      return Promise.resolve();
+    });
+
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    const response = await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ position: [0, 0], guid: 'point-a', wish: 0 }),
+    });
+    // Имитация doDiscovery игры: обновление кэша в микротаске после await response.json().
+    void response.json().then(() => {
+      localStorage.setItem('inventory-cache', 'updated');
+    });
+
+    await flushMicrotasks();
     jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+    expect(mockSync).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(300);
+    await flushMicrotasks();
+    expect(mockSync).not.toHaveBeenCalled();
+
+    // На t = 500ms тело ответа завершается, игра обновляет кэш, а sync уходит в макротаску.
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
+
+    expect(mockSync).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledWith(['point-a']);
+    expect(cacheSeenBySync).toBe('updated');
+  });
+
+  test('HTTP 200 с полем error в теле - sync не вызывается', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ error: 'Cooldown' })));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await discoverPointAndDrainTimers('point-a');
 
     expect(mockSync).not.toHaveBeenCalled();
   });
 
-  test('disable между fetch resolve и setTimeout: sync не запланирован', async () => {
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+  test('HTTP 200 с не-JSON телом - sync не вызывается', async () => {
+    window.fetch = jest.fn(() =>
+      Promise.resolve(new Response('<html>gateway error</html>', { status: 200 })),
+    );
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await discoverPointAndDrainTimers('point-a');
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('HTTP 200 с JSON null - sync не вызывается', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse(null)));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await discoverPointAndDrainTimers('point-a');
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('GET /api/discover игнорируется даже при наличии guid в init.body', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await discoverPointAndDrainTimers('point-a', 'GET');
+    await discoverPointAndDrainTimers('point-b', 'get');
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('disable во время ожидания cloned.json(): старый discover не вызывает sync', async () => {
+    const deferred = makeDeferredBodyResponse();
+    window.fetch = jest.fn(() => Promise.resolve(deferred.response));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+    await flushMicrotasks();
+
+    void refsLayerSync.disable();
+    deferred.resolve({ loot: [] });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('disable -> enable до завершения старого cloned.json(): старый discover не вызывает sync', async () => {
+    const deferred = makeDeferredBodyResponse();
+    window.fetch = jest.fn(() => Promise.resolve(deferred.response));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'stale-point' }),
+    });
+    await flushMicrotasks();
+
+    void refsLayerSync.disable();
+    void refsLayerSync.enable();
+    deferred.resolve({ loot: [] });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('disable между cloned.json() и тиком setTimeout(0): таймер отменён, sync не вызывается', async () => {
+    const clearTimeoutSpy = jest.spyOn(globalThis, 'clearTimeout');
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+    await flushMicrotasks();
+
+    void refsLayerSync.disable();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('disable между fetch resolve и then-цепочкой: sync не запланирован', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
@@ -95,22 +262,85 @@ describe('refsLayerSync', () => {
       method: 'POST',
       body: JSON.stringify({ guid: 'point-a' }),
     });
-    // Отключаем модуль ДО того как then-цепочка успеет отработать.
     void refsLayerSync.disable();
     await fetchPromise;
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
     jest.advanceTimersByTime(100);
+    await flushMicrotasks();
 
     expect(mockSync).not.toHaveBeenCalled();
   });
 
+  test('синхронная ошибка разбора аргументов в patchedFetch логируется один раз и не ломает fetch игры', async () => {
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const response = makeJsonResponse({ loot: [] });
+    window.fetch = jest.fn(() => Promise.resolve(response));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    const brokenUrl = new URL('https://sbg-game.ru/api/discover');
+    jest.spyOn(brokenUrl, 'toString').mockImplementation(() => {
+      throw new Error('url toString failed');
+    });
+
+    const returned = await window.fetch(brokenUrl, {
+      method: 'POST',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+
+    expect(returned).toBe(response);
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining('[SVP refsLayerSync]'),
+      expect.any(Error),
+    );
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('синхронная ошибка response.clone() логируется один раз за включение и не ломает последующие вызовы', async () => {
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const brokenFirst = makeJsonResponse({ loot: [] });
+    jest.spyOn(brokenFirst, 'clone').mockImplementation(() => {
+      throw new Error('clone failed 1');
+    });
+    const brokenSecond = makeJsonResponse({ loot: [] });
+    jest.spyOn(brokenSecond, 'clone').mockImplementation(() => {
+      throw new Error('clone failed 2');
+    });
+    const healthyThird = makeJsonResponse({ loot: [] });
+
+    window.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(brokenFirst)
+      .mockResolvedValueOnce(brokenSecond)
+      .mockResolvedValueOnce(healthyThird);
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await discoverPoint('point-a');
+    expect(mockSync).not.toHaveBeenCalled();
+    expect(consoleError).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining('[SVP refsLayerSync]'),
+      expect.any(Error),
+    );
+
+    await discoverPoint('point-b');
+    expect(mockSync).not.toHaveBeenCalled();
+    expect(consoleError).toHaveBeenCalledTimes(1);
+
+    await discoverPoint('point-c');
+    expect(mockSync).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledWith(['point-c']);
+  });
+
   test('отказ sync логируется один раз и не отключает перехват', async () => {
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    // Sync ходит в игровой OL-слой: после смены версии игры его промис
-    // отклоняется, и без catch это стало бы unhandled rejection.
     mockSync.mockRejectedValueOnce(new Error('game changed'));
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
@@ -120,8 +350,6 @@ describe('refsLayerSync', () => {
       expect.any(Error),
     );
 
-    // Перехват на месте: следующий discover снова запускает sync, а вторая
-    // ошибка не плодит записи в логе.
     mockSync.mockRejectedValueOnce(new Error('game changed'));
     await discoverPoint('point-b');
     expect(mockSync).toHaveBeenCalledTimes(2);
@@ -132,16 +360,13 @@ describe('refsLayerSync', () => {
   test('повторное включение модуля снова разрешает запись об отказе', async () => {
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     mockSync.mockRejectedValueOnce(new Error('game changed'));
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
     await discoverPoint('point-a');
     expect(consoleError).toHaveBeenCalledTimes(1);
 
-    // Счётчик привязан к включению модуля, а не к жизни страницы: после
-    // re-enable отказ описывает уже новое состояние игры, и молчать о нём
-    // из-за записи, сделанной до выключения, нельзя.
     void refsLayerSync.disable();
     void refsLayerSync.enable();
     mockSync.mockRejectedValueOnce(new Error('game changed'));
@@ -150,45 +375,54 @@ describe('refsLayerSync', () => {
     expect(consoleError).toHaveBeenCalledTimes(2);
   });
 
-  test('игнорирует не-/api/discover URL', async () => {
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+  test('ответ без response.clone сразу планирует sync в макротаске', async () => {
+    const minimalResponse = new Response(null, { status: 200 });
+    Object.defineProperty(minimalResponse, 'clone', { value: undefined });
+    window.fetch = jest.fn(() => Promise.resolve(minimalResponse));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
-    await window.fetch('/api/inview', { method: 'POST', body: '{}' });
-    await Promise.resolve();
-    await Promise.resolve();
-    jest.advanceTimersByTime(100);
+    await discoverPoint('point-a');
+
+    expect(mockSync).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledWith(['point-a']);
+  });
+
+  test('игнорирует не-/api/discover URL', async () => {
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    await window.fetch('/api/inview', {
+      method: 'POST',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
 
     expect(mockSync).not.toHaveBeenCalled();
   });
 
   test('discover без guid в body - sync не вызывается', async () => {
-    window.fetch = jest.fn(() => Promise.resolve(makeOkResponse()));
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
     await window.fetch('/api/discover', { method: 'POST', body: JSON.stringify({}) });
-    await Promise.resolve();
-    await Promise.resolve();
-    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
 
     expect(mockSync).not.toHaveBeenCalled();
   });
 
   test('discover с не-200 response - sync не вызывается', async () => {
-    const badResponse = { ok: false, status: 500 } as unknown as Response;
-    window.fetch = jest.fn(() => Promise.resolve(badResponse));
+    window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] }, 500)));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
-    await window.fetch('/api/discover', {
-      method: 'POST',
-      body: JSON.stringify({ guid: 'point-a' }),
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-    jest.advanceTimersByTime(100);
+    await discoverPoint('point-a');
 
     expect(mockSync).not.toHaveBeenCalled();
   });

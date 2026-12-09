@@ -35,45 +35,47 @@
 
 ### Перехват /api/discover
 
-Модуль ставит monkey-patch на `window.fetch` при первом enable. Перехватчик пропускает все запросы, кроме `/api/discover`. Для них извлекает `guid` целевой точки из request body и через `DETECTION_DELAY_MS` (100мс) запускает синхронизацию счётчика этой точки.
+Модуль ставит monkey-patch на `window.fetch` при первом enable. Перехватчик отбирает только запросы `POST /api/discover` (метод проверяется без учёта регистра, поскольку игра отправляет `'post'`), извлекает `guid` целевой точки из request body и на успешном ответе (`response.ok`) клонирует его через `response.clone()`.
+
+### Ожидание тела ответа вместо фиксированной задержки
+
+Игра в `doDiscovery` (`refs/game/script.js:828-855`) обновляет `localStorage['inventory-cache']` в микротаске сразу после `await response.json()`. Перехватчик дожидается `await cloned.json()`, отсекает невалидный JSON, не-объектное тело и ответы с truthy полем `error`, и планирует `syncRefsCountForPoints([guid])` через `setTimeout(..., 0)`. Следующая макротаска гарантированно выполняется после того, как микротаска `doDiscovery` записала свежий кэш, независимо от времени доставки тела ответа по сети. Если у ответа отсутствует метод `clone`, синхронизация сразу ставится в `setTimeout(..., 0)`.
+
+Для путей удаления (cleanup, refsOnMap) ожидание не требуется: наш код сам обновляет кэш через `updateInventoryCache(deletions)` синхронно после успешного `await deleteInventoryItems`, и затем сразу вызывает sync.
 
 ### Синхронизация через core-утилиту
 
 Сама логика обновления вынесена в `core/refsHighlightSync.ts`. Утилита `syncRefsCountForPoints(pointGuids)`:
 
-1. Проверяет `isModuleEnabledByUser('refsLayerSync')` — если выключен, silent return.
-2. Читает свежий `inventory-cache` (источник истины — количество ключей в инвентаре).
+1. Проверяет `isModuleEnabledByUser('refsLayerSync')` - если выключен, silent return.
+2. Читает свежий `inventory-cache` (источник истины - количество ключей в инвентаре).
 3. Для каждой точки находит feature по `getFeatureById(guid)` в `points`-layer.
-4. Если `highlight['7']` уже совпадает с amount из кэша — silent skip.
-5. Иначе — in-place мутация `highlight['7']` через `Reflect.set` + `feature.changed()`.
+4. Проверяет текущее `highlight['7']`: при `target === 0` пропускает только `0`, `undefined` и `null` (сохраняя sparse-объект), а нечисловые truthy значения (например, `"2"` или `"0"`) перезаписывает в число `0`; при `target > 0` сравнивает строго (`existing === target`).
+5. При отличии - in-place мутация `highlight['7']` через `Reflect.set` + `feature.changed()`.
 
-Этот же механизм используется при удалении ключей через `inventoryCleanup` (fast и slow) и через `refsOnMap` viewer — один источник истины для всех путей изменения количества ключей.
-
-### Задержка 100мс на discover
-
-Игра в continuation после `await fetch('/api/discover')` обновляет `localStorage['inventory-cache']` (refs/game/script.js:817). Sync читает кэш как источник истины — нужно дать игре успеть его обновить. 100мс — достаточно для синхронных DOM-операций continuation и при этом ниже порога перцептивной задержки.
-
-Для путей удаления (cleanup, refsOnMap) задержка не нужна: наш код сам обновляет кэш через `updateInventoryCache(deletions)` синхронно после успешного `await deleteInventoryItems`, и затем сразу вызывает sync.
+Этот же механизм используется при удалении ключей через `inventoryCleanup` (fast и slow) и через `refsOnMap` viewer - один источник истины для всех путей изменения количества ключей.
 
 ### Forward-compat встроен
 
 Когда разработчик игры исправит баг и сама обновит `prop.highlight['7']` после discover, к моменту тика sync увидит, что значение в feature уже совпадает с amount в кэше, и пропустит мутацию. Никакого двойного gain не возникнет — модуль автоматически становится no-op.
 
-## Защита от race-condition
+## Защита от race-condition и ошибок
 
-`discoverHookEnabled` проверяется перед обработкой response и перед `setTimeout`-callback применения sync. Disable между перехватом и тиком таймера приведёт к пропуску sync — как и должно быть.
+`discoverHookEnabled` и счётчик поколений `hookGeneration` проверяются до чтения тела, после `await cloned.json()` и внутри колбэка `setTimeout(..., 0)`. Все запланированные таймеры хранятся в `Set` и отменяются через `clearTimeout` на `disable()`, поэтому старый discover не вызовет sync ни после выключения, ни после быстрого `disable()` -> `enable()`.
 
 `pointsSource` находится lazy в `core/refsHighlightSync.ts` через `getOlMap()`; первый sync ждёт промис, последующие синхронны.
 
-Sync ходит в игровой OL-слой и в `inventory-cache`, поэтому после смены версии игры его промис может отклониться. Отказ пишется в консоль один раз за включение модуля и дальше игнорируется: игре он не виден - её `fetch` уже отдан, - но без обработки стал бы unhandled rejection. Перехват при этом остаётся, следующий discover снова запускает sync.
+Вызов `originalFetch` в обёртке `window.fetch` идёт вне `try`, а разбор аргументов, `response.clone()` и отклонение промиса sync изолированы и логируются с префиксом `[SVP refsLayerSync]` не более одного раза за включение модуля. Перехват при этом остаётся активным, и следующие discover продолжают синхронизироваться.
 
 ## Файловая структура
 
-| Файл                    | Назначение                                                                                                                                |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `refsLayerSync.ts`      | Определение модуля + `installDiscoverFetchHook` + извлечение `guid` из request body. Sync делегируется в `core/refsHighlightSync`         |
-| `refsLayerSync.test.ts` | Тесты hook-перехвата `/api/discover`, lazy install fetch-патча, disable между response и тиком, фильтрация не-discover URL и не-200 ответ |
+| Файл                    | Назначение                                                                                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refsLayerSync.ts`      | Определение модуля, `installDiscoverFetchHook`, фильтрация `POST /api/discover`, чтение клона ответа и отмена таймеров на `disable`. Sync в `core/refsHighlightSync` |
+| `refsLayerSync.test.ts` | Тесты перехвата `POST /api/discover`, медленного тела ответа, отсева `error`/не-JSON/`GET`, гонок `disable`/`enable`, изоляции ошибок и lazy install                 |
 
 ## Настройки
 
 Модуль не имеет настроек. Включён по умолчанию.
+
+🤖 Generated with Gemini 4 Neon
