@@ -16,6 +16,7 @@ import {
   assertReleasePr,
   renderLocal,
   digest,
+  main,
 } from './releaseNotes.mjs';
 import { prepareRelease, runCommands } from './prepareRelease.mjs';
 
@@ -48,6 +49,36 @@ const state = {
 };
 const text = `# v1.3.0\n\n${state.notes}\n`;
 const client = () => new ReleaseNotes(repository);
+
+test('ошибка Prepare release публикуется только на проверенном коммите PR', async (t) => {
+  const statuses = [];
+  let current = pull;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/pulls/60')) return Response.json(current);
+    assert.equal(path, `/repos/${repository}/statuses/${head}`);
+    statuses.push(JSON.parse(options.body));
+    return Response.json({});
+  });
+  const environment = {
+    GITHUB_REPOSITORY: repository,
+    GITHUB_RUN_ID: '123',
+    RELEASE_HEAD: head,
+    GH_TOKEN: 'fixture',
+  };
+  await main(['preparation-failed', '60'], environment);
+  assert.deepEqual(statuses, [
+    {
+      context: 'check',
+      state: 'failure',
+      description: 'Release preparation failed',
+      target_url: `https://github.com/${repository}/actions/runs/123`,
+    },
+  ]);
+  current = { ...pull, head: { ...pull.head, sha: 'c'.repeat(40) } };
+  await main(['preparation-failed', '60'], environment);
+  assert.equal(statuses.length, 1);
+});
 
 test('preparation launches npm scripts from a directory with spaces', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'release npm '));
@@ -196,18 +227,22 @@ function apiFixture(routes) {
       const route = routes[path];
       assert.ok(route, `Unexpected request ${path}`);
       const result = typeof route === 'function' ? route(options) : route;
+      if (result instanceof Response) return result;
       return { ok: true, status: 200, json: async () => result };
     },
   });
   return { api, requests };
 }
 
-function releaseStateRoutes() {
-  const encodedFile = (content) => ({
+function encodedFile(content) {
+  return {
     type: 'file',
     encoding: 'base64',
     content: Buffer.from(content).toString('base64'),
-  });
+  };
+}
+
+function releaseStateRoutes() {
   return {
     '/issues/60/comments?per_page=100&page=1': [comment],
     [`/contents/.release-please-manifest.json?ref=${head}`]: encodedFile('{".":"1.3.0"}'),
@@ -450,6 +485,126 @@ test('final notes edits set a failing required status instead of leaving a green
   assert.equal(sent.state, 'failure');
 });
 
+const previousSnapshot = JSON.stringify({
+  ...client().snapshot(state),
+  pullRequest: pull.number - 1,
+  version: '1.2.0',
+});
+const missingFile = () => new Response(null, { status: 404 });
+for (const [scenario, current, previous, prBody, expected, reason] of [
+  ['first release with a draft description', missingFile, missingFile, 'Release Please', 'pending'],
+  ['first release with approved notes', missingFile, missingFile, description, 'pending'],
+  [
+    'unchanged preparation from the previous release',
+    encodedFile(previousSnapshot),
+    encodedFile(previousSnapshot),
+    'Release Please',
+    'pending',
+  ],
+  [
+    'removed preparation from the base branch',
+    missingFile,
+    encodedFile(previousSnapshot),
+    description,
+    'failure',
+    /removed/i,
+  ],
+  [
+    'invalid snapshot JSON',
+    encodedFile('{broken'),
+    missingFile,
+    description,
+    'failure',
+    SyntaxError,
+  ],
+  [
+    'another PR snapshot introduced in this branch',
+    encodedFile(previousSnapshot),
+    missingFile,
+    description,
+    'failure',
+    /another PR/,
+  ],
+  [
+    'prepared release',
+    encodedFile(JSON.stringify(client().snapshot(state))),
+    missingFile,
+    description,
+    'success',
+  ],
+  [
+    'notes removed after preparation',
+    encodedFile(JSON.stringify(client().snapshot(state))),
+    missingFile,
+    'Release Please',
+    'failure',
+    /notes start marker/,
+  ],
+  [
+    'changed main after preparation',
+    encodedFile(JSON.stringify({ ...client().snapshot(state), baseSha: head })),
+    missingFile,
+    description,
+    'failure',
+    /Main changed/,
+  ],
+  [
+    'denied snapshot access',
+    () => new Response(null, { status: 403 }),
+    missingFile,
+    description,
+    'failure',
+    /403/,
+  ],
+  [
+    'base lookup outage',
+    missingFile,
+    () => new Response(null, { status: 500 }),
+    description,
+    'failure',
+    /500/,
+  ],
+]) {
+  test(`release readiness: ${scenario}`, async () => {
+    const { api, requests } = apiFixture({
+      ...releaseStateRoutes(),
+      [`/contents/.release-notes.json?ref=${head}`]: current,
+      [`/contents/.release-notes.json?ref=${base}`]: previous,
+      [`/contents/RELEASE_NOTES.md?ref=${head}`]: encodedFile(text),
+      [`/statuses/${head}`]: {},
+    });
+    const updating = api.status({ ...pull, body: prBody });
+    if (reason) await assert.rejects(updating, reason);
+    else await updating;
+    const statuses = requests.filter((request) => request.method === 'POST');
+    assert.equal(statuses.length, 1);
+    const sent = JSON.parse(statuses[0].body);
+    assert.equal(sent.context, 'check');
+    assert.equal(sent.state, expected);
+    if (expected === 'pending') assert.match(sent.description, /Prepare release/);
+  });
+}
+
+test('strict release verification rejects an unprepared branch', async () => {
+  const { api } = apiFixture({
+    ...releaseStateRoutes(),
+    [`/contents/.release-notes.json?ref=${head}`]: missingFile,
+  });
+  await assert.rejects(api.check(pull), /404/);
+});
+
+test('a fork with a matching branch name cannot trigger release validation', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-event-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const eventPath = join(directory, 'event.json');
+  const fork = structuredClone(pull);
+  fork.head.repo.full_name = 'fork/example';
+  writeFileSync(eventPath, JSON.stringify({ pull_request: fork }));
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('Unexpected GitHub request'));
+  await main(['event'], { GITHUB_REPOSITORY: repository, GITHUB_EVENT_PATH: eventPath });
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('apply accepts only generated files and uses a non-forced branch update', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'release-materials-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -491,7 +646,7 @@ test('apply accepts only generated files and uses a non-forced branch update', a
   assert.equal(requests.length, count);
 });
 
-for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
+for (const response of ['fresh', 'stale', 'changed notes', 'changed base', 'missing snapshot']) {
   test(`apply validates its created commit after a ${response} PR response`, async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'release-status-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -531,11 +686,10 @@ for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
       'RELEASE_NOTES.md': text,
     };
     for (const [path, content] of Object.entries(preparedFiles)) {
-      routes[`/contents/${encodeURIComponent(path)}?ref=${newCommit}`] = {
-        type: 'file',
-        encoding: 'base64',
-        content: Buffer.from(content).toString('base64'),
-      };
+      routes[`/contents/${encodeURIComponent(path)}?ref=${newCommit}`] =
+        response === 'missing snapshot' && path === '.release-notes.json'
+          ? missingFile
+          : encodedFile(content);
     }
     const { api, requests } = apiFixture(routes);
     const fetcher = api.fetcher;
@@ -544,8 +698,8 @@ for (const response of ['fresh', 'stale', 'changed notes', 'changed base']) {
         ? { ok: false, status: 404 }
         : fetcher(url, options);
     const applying = api.apply(pull, directory, ['RELEASE_NOTES.md', '.release-notes.json']);
-    const invalid = response.startsWith('changed');
-    if (invalid) await assert.rejects(applying, /Release notes changed|Main changed/);
+    const invalid = response.startsWith('changed') || response === 'missing snapshot';
+    if (invalid) await assert.rejects(applying, /Release notes changed|Main changed|404/);
     else assert.equal(await applying, newCommit);
     const statuses = requests.filter((request) => request.path.startsWith('/statuses/'));
     assert.equal(statuses.length, 1);

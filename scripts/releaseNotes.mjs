@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-
 import { removeReleaseHeadingDate } from './releaseHeading.mjs';
 
 export const COMMENT_MARKER = '<!-- release-notes:v1 -->';
@@ -68,6 +67,10 @@ export function assertReleasePr(pull, repository, { merged = false } = {}) {
   assert.match(pull.base.sha, SHA, 'Invalid base SHA');
 }
 
+function isReleaseBranch(pull, repository) {
+  return pull?.head.ref === RELEASE_BRANCH && pull.head.repo?.full_name === repository;
+}
+
 export class ReleaseNotes {
   constructor(repository, { token = '', fetcher = fetch } = {}) {
     assert.match(repository, /^[\w.-]+\/[\w.-]+$/, 'Expected owner/repository');
@@ -76,7 +79,7 @@ export class ReleaseNotes {
     this.fetcher = fetcher;
   }
 
-  async request(path, { method = 'GET', body } = {}) {
+  async request(path, { method = 'GET', body, allowNotFound = false } = {}) {
     if (method !== 'GET') assert.ok(this.token, 'A GitHub token is required for writes');
     const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -88,6 +91,7 @@ export class ReleaseNotes {
       signal: AbortSignal.timeout(30_000),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    if (allowNotFound && response.status === 404) return undefined;
     assert.ok(response.ok, `GitHub ${method} ${path.split('?')[0]} failed (${response.status})`);
     return response.status === 204 ? undefined : response.json();
   }
@@ -111,8 +115,8 @@ export class ReleaseNotes {
       assertReleasePr(pull, this.repository);
       return pull;
     }
-    const pulls = (await this.pages('/pulls?state=open&base=main')).filter(
-      (pull) => pull.head.ref === RELEASE_BRANCH && pull.head.repo.full_name === this.repository,
+    const pulls = (await this.pages('/pulls?state=open&base=main')).filter((pull) =>
+      isReleaseBranch(pull, this.repository),
     );
     if (optional && pulls.length === 0) return undefined;
     assert.equal(pulls.length, 1, 'Expected exactly one open release PR');
@@ -124,10 +128,12 @@ export class ReleaseNotes {
     return selectComment(await this.pages(`/issues/${pull.number}/comments`));
   }
 
-  async file(path, ref) {
+  async file(path, ref, { allowNotFound = false } = {}) {
     const file = await this.request(
       `/contents/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`,
+      { allowNotFound },
     );
+    if (allowNotFound && file === undefined) return undefined;
     assert.equal(file.type, 'file', 'Expected a repository file');
     assert.equal(file.encoding, 'base64', 'Expected base64 repository content');
     return Buffer.from(file.content, 'base64').toString('utf8');
@@ -187,9 +193,27 @@ export class ReleaseNotes {
     );
   }
 
-  async check(pull) {
+  async check(pull, { allowUnprepared = false } = {}) {
+    const contents = await this.file(SNAPSHOT_PATH, pull.head.sha, {
+      allowNotFound: allowUnprepared,
+    });
+    const snapshot = contents === undefined ? undefined : JSON.parse(contents);
+    if (allowUnprepared && snapshot?.pullRequest !== pull.number) {
+      const base = await this.file(SNAPSHOT_PATH, pull.base.sha, { allowNotFound: true });
+      if (contents === undefined) {
+        assert.equal(base, undefined, 'Preparation snapshot was removed from the release branch');
+        return;
+      }
+      if (
+        contents === base &&
+        snapshot?.repository === this.repository &&
+        Number.isSafeInteger(snapshot.pullRequest) &&
+        snapshot.pullRequest > 0 &&
+        snapshot.pullRequest < pull.number
+      )
+        return;
+    }
     const state = await this.state(pull);
-    const snapshot = JSON.parse(await this.file(SNAPSHOT_PATH, pull.head.sha));
     this.validate(snapshot, state, await this.file(NOTES_PATH, pull.head.sha));
     return state;
   }
@@ -207,28 +231,37 @@ export class ReleaseNotes {
     return state;
   }
 
-  async status(pull, failOnInvalid = true) {
-    let error;
-    try {
-      await this.check(pull);
-    } catch (failure) {
-      error = failure;
-    }
+  async writeStatus(
+    pull,
+    state,
+    description,
+    targetUrl = `https://github.com/${this.repository}/pull/${pull.number}`,
+  ) {
     await this.request(`/statuses/${pull.head.sha}`, {
       method: 'POST',
       body: {
-        state: error ? 'failure' : 'success',
-        /* Обязательный check требует одновременно check run и commit status GitHub.
-           🤖 Generated with GPT-6.1 Sol */
+        state,
+        // Защита main требует check run и commit status с одинаковым именем.
         context: 'check',
-        description: error
-          ? 'Release notes: preparation is missing or stale'
-          : 'Release notes match the prepared release',
-        target_url: `https://github.com/${this.repository}/pull/${pull.number}`,
+        description,
+        target_url: targetUrl,
       },
     });
-    if (error && failOnInvalid) throw error;
-    if (error) console.log(error.message);
+  }
+
+  async status(pull, { allowUnprepared = true } = {}) {
+    let prepared;
+    try {
+      prepared = await this.check(pull, { allowUnprepared });
+    } catch (error) {
+      await this.writeStatus(pull, 'failure', 'Release notes validation failed');
+      throw error;
+    }
+    if (prepared) {
+      await this.writeStatus(pull, 'success', 'Release notes match the prepared release');
+    } else {
+      await this.writeStatus(pull, 'pending', 'Waiting for Prepare release');
+    }
   }
 
   async apply(pull, directory, paths) {
@@ -277,7 +310,10 @@ export class ReleaseNotes {
     /* После записи ref GitHub может ещё вернуть прежний head PR.
        🤖 Generated with GPT-6.1 Sol */
     const refreshedPull = await this.find(pull.number);
-    await this.status({ ...refreshedPull, head: { ...refreshedPull.head, sha: commit.sha } });
+    await this.status(
+      { ...refreshedPull, head: { ...refreshedPull.head, sha: commit.sha } },
+      { allowUnprepared: false },
+    );
     return commit.sha;
   }
 }
@@ -342,18 +378,30 @@ export async function main(args, environment = process.env) {
     : {};
   const number = argument ? Number(argument) : event.pull_request?.number || event.issue?.number;
   if (command === 'event' && event.issue && !event.issue.pull_request) return;
-  if (command === 'event' && event.pull_request?.head.ref !== RELEASE_BRANCH && !event.issue)
+  if (command === 'event' && !event.issue && !isReleaseBranch(event.pull_request, repository))
     return;
   let pull;
   if (command === 'event' && event.issue) {
     pull = await client.request(`/pulls/${number}`);
-    if (pull.head.ref !== RELEASE_BRANCH || pull.state !== 'open') return;
+    if (!isReleaseBranch(pull, repository) || pull.state !== 'open') return;
     assertReleasePr(pull, repository);
   } else {
     pull = await client.find(number, command === 'ensure');
   }
   if (!pull) {
     console.log('No open release PR');
+    return;
+  }
+  if (command === 'preparation-failed') {
+    assert.match(environment.RELEASE_HEAD || '', SHA, 'Missing inspected release SHA');
+    if (pull.head.sha === environment.RELEASE_HEAD) {
+      await client.writeStatus(
+        pull,
+        'failure',
+        'Release preparation failed',
+        `https://github.com/${repository}/actions/runs/${environment.GITHUB_RUN_ID}`,
+      );
+    }
     return;
   }
   if (command === 'ensure') {
@@ -363,7 +411,7 @@ export async function main(args, environment = process.env) {
       readFileSync('.github/RELEASE_NOTES_TEMPLATE.md', 'utf8'),
     );
     console.log(comment.html_url);
-    await client.status(pull, false);
+    await client.status(pull);
     return;
   }
   if (command === 'event') return client.status(pull);
