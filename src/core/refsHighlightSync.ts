@@ -84,9 +84,17 @@ export async function syncRefsCountForPoints(pointGuids: readonly string[]): Pro
     const highlight = feature.get('highlight');
     if (typeof highlight !== 'object' || highlight === null) continue;
     const existing: unknown = Reflect.get(highlight, REFS_CHANNEL_KEY);
-    const current = typeof existing === 'number' ? existing : 0;
     const target = amountByPoint.get(guid) ?? 0;
-    if (current === target) continue;
+    /*
+     * FeatureStyles.LIGHT рисует любое truthy значение (включая строки "2" и
+     * "0"), поэтому при target === 0 пропускаем только 0, undefined и null,
+     * сохраняя sparse-объект без лишней записи ключа.
+     */
+    const isUnchanged =
+      target === 0
+        ? existing === 0 || existing === undefined || existing === null
+        : existing === target;
+    if (isUnchanged) continue;
     Reflect.set(highlight, REFS_CHANNEL_KEY, target);
     if (typeof feature.changed === 'function') feature.changed();
   }

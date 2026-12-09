@@ -1,27 +1,25 @@
+import { isRecord } from '../../core/isRecord';
 import type { IFeatureModule } from '../../core/moduleRegistry';
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 
 const MODULE_ID = 'refsLayerSync';
-
 const DISCOVER_URL_PATTERN = /\/api\/discover(\?|$)/;
-// Задержка перед sync. За это время игра успевает отработать свой continuation
-// после `await fetch` и обновить `inventory-cache` (refs/game/script.js:817 -
-// `localStorage.setItem('inventory-cache', ...)`). Sync читает кэш как
-// источник истины для нового значения highlight['7'], поэтому ждём, пока
-// кэш будет актуален.
-const DETECTION_DELAY_MS = 100;
+
+interface IDiscoverResponse {
+  readonly ok: boolean;
+  clone?: () => Response;
+}
 
 let discoverHookEnabled = false;
 let discoverFetchInstalled = false;
 let originalFetchBeforePatch: typeof window.fetch | null = null;
 let syncFailureReported = false;
+let hookGeneration = 0;
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
 /**
- * Sync ходит в игровой OL-слой и в inventory-cache, поэтому смена версии игры
- * отклоняет его промис. Игре этот отказ не виден - её fetch уже отдан, - но без
- * catch он стал бы unhandled rejection. Запись делается один раз за включение
- * модуля: discover приходит на каждое изучение точки, и повтор вытеснил бы
- * полезные строки из core/errorLog (там хранятся последние 50).
+ * Логирует отказ синхронизации один раз за включение модуля, чтобы частые
+ * discover не вытесняли записи из core/errorLog.
  */
 function reportSyncFailure(error: unknown): void {
   if (syncFailureReported) return;
@@ -29,23 +27,31 @@ function reportSyncFailure(error: unknown): void {
   console.error(`[SVP ${MODULE_ID}] счётчик ключей после discover не обновлён:`, error);
 }
 
+function isActiveGeneration(generation: number): boolean {
+  return discoverHookEnabled && generation === hookGeneration;
+}
+
+function clearPendingTimers(): void {
+  for (const timerId of pendingTimers) {
+    clearTimeout(timerId);
+  }
+  pendingTimers.clear();
+}
+
 /**
  * Извлекает guid целевой точки из RequestInit body. /api/discover - POST
  * с JSON-payload `{position, guid, wish}` (refs/game/script.js:797-801).
- * Возвращает null, если body отсутствует, не строка, не парсится или не
- * содержит guid.
  */
 function extractDiscoverGuidFromInit(init: RequestInit | undefined): string | null {
   const body = init?.body;
   if (typeof body !== 'string') return null;
   try {
     const parsed: unknown = JSON.parse(body);
-    if (typeof parsed === 'object' && parsed !== null && 'guid' in parsed) {
-      const guid = parsed.guid;
-      if (typeof guid === 'string') return guid;
+    if (isRecord(parsed) && typeof parsed.guid === 'string') {
+      return parsed.guid;
     }
   } catch {
-    // невалидный JSON - не наш случай.
+    // Невалидный JSON не относится к контракту /api/discover.
   }
   return null;
 }
@@ -53,17 +59,72 @@ function extractDiscoverGuidFromInit(init: RequestInit | undefined): string | nu
 function extractUrl(input: RequestInfo | URL): string | null {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.toString();
-  // Request: у него поле `url: string` в DOM lib; null - страховка для моков
-  // в тестах, где может прийти неполный объект без url.
+  // Страховка для неполных моков Request без поля url.
   return typeof input.url === 'string' ? input.url : null;
 }
 
 /**
- * Ставит monkey-patch на window.fetch один раз за жизнь страницы. Перехват
- * пропускает все запросы кроме /api/discover; для них через DETECTION_DELAY_MS
- * запускает sync счётчика ключей по inventory-cache (источник истины).
- *
- * Срабатывает только пока модуль enabled - флаг проверяется внутри обработчика.
+ * Возвращает HTTP-метод в верхнем регистре: игра отправляет запросы строчным
+ * `'post'` в apiSend (refs/game/script.js:4438).
+ */
+function extractMethod(input: RequestInfo | URL, init: RequestInit | undefined): string {
+  if (typeof init?.method === 'string') return init.method.toUpperCase();
+  if (typeof input !== 'string' && !(input instanceof URL) && typeof input.method === 'string') {
+    return input.method.toUpperCase();
+  }
+  return 'GET';
+}
+
+function scheduleRefsSync(targetGuid: string, generation: number): void {
+  /*
+   * Переносим sync в следующую макротаску: игра обновляет inventory-cache в
+   * микротаске после `await response.json()` внутри doDiscovery. Нельзя
+   * перехватывать localStorage.setItem из-за конфликта с inventoryCleanup,
+   * который восстанавливает оригинальный setItem на disable().
+   */
+  const timerId = setTimeout(() => {
+    pendingTimers.delete(timerId);
+    if (!isActiveGeneration(generation)) return;
+    void syncRefsCountForPoints([targetGuid]).catch(reportSyncFailure);
+  }, 0);
+  pendingTimers.add(timerId);
+}
+
+async function handleDiscoverResponse(
+  response: IDiscoverResponse,
+  targetGuid: string,
+  generation: number,
+): Promise<void> {
+  if (!isActiveGeneration(generation)) return;
+  if (!response.ok) return;
+
+  if (typeof response.clone === 'function') {
+    let cloned: Response;
+    try {
+      cloned = response.clone();
+    } catch (error) {
+      reportSyncFailure(error);
+      return;
+    }
+
+    let payload: unknown;
+    try {
+      payload = await cloned.json();
+    } catch {
+      return;
+    }
+
+    if (!isActiveGeneration(generation)) return;
+    if (!isRecord(payload) || Boolean(payload.error)) return;
+  }
+
+  scheduleRefsSync(targetGuid, generation);
+}
+
+/**
+ * Ставит monkey-patch на window.fetch один раз за жизнь страницы. Для POST
+ * /api/discover дожидается чтения клона тела ответа и запускает синхронизацию
+ * счётчика ключей в следующей макротаске.
  */
 export function installDiscoverFetchHook(): void {
   if (discoverFetchInstalled) return;
@@ -76,24 +137,25 @@ export function installDiscoverFetchHook(): void {
     ...args: Parameters<typeof window.fetch>
   ): Promise<Response> {
     const responsePromise = originalFetch.apply(this, args);
-    if (!discoverHookEnabled) return responsePromise;
-    const url = extractUrl(args[0]);
-    if (!url || !DISCOVER_URL_PATTERN.test(url)) return responsePromise;
-    const targetGuid = extractDiscoverGuidFromInit(args[1]);
-    if (!targetGuid) return responsePromise;
-    void responsePromise.then(
-      (response) => {
-        if (!response.ok) return;
-        if (!discoverHookEnabled) return;
-        setTimeout(() => {
-          if (!discoverHookEnabled) return;
-          void syncRefsCountForPoints([targetGuid]).catch(reportSyncFailure);
-        }, DETECTION_DELAY_MS);
-      },
-      () => {
-        // Сетевой сбой - игре уже сообщено через rejection основного промиса.
-      },
-    );
+    try {
+      if (!discoverHookEnabled) return responsePromise;
+      const url = extractUrl(args[0]);
+      if (!url || !DISCOVER_URL_PATTERN.test(url)) return responsePromise;
+      if (extractMethod(args[0], args[1]) !== 'POST') return responsePromise;
+      const targetGuid = extractDiscoverGuidFromInit(args[1]);
+      if (!targetGuid) return responsePromise;
+      const generation = hookGeneration;
+      void responsePromise.then(
+        (response) => {
+          void handleDiscoverResponse(response, targetGuid, generation).catch(reportSyncFailure);
+        },
+        () => {
+          // Сетевой сбой уже передан игре через отклонение responsePromise.
+        },
+      );
+    } catch (error) {
+      reportSyncFailure(error);
+    }
     return responsePromise;
   };
 }
@@ -105,6 +167,8 @@ export function uninstallDiscoverFetchHookForTest(): void {
   originalFetchBeforePatch = null;
   discoverFetchInstalled = false;
   discoverHookEnabled = false;
+  hookGeneration++;
+  clearPendingTimers();
   syncFailureReported = false;
 }
 
@@ -131,5 +195,7 @@ export const refsLayerSync: IFeatureModule = {
 
   disable(): void {
     discoverHookEnabled = false;
+    hookGeneration++;
+    clearPendingTimers();
   },
 };
