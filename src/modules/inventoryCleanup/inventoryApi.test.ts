@@ -407,6 +407,113 @@ describe('deleteInventoryItems', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  test('returns total: null without fetching when deletions list is empty', async () => {
+    const result = await deleteInventoryItems([]);
+
+    expect(result).toEqual({ total: null });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test('returns total: 0 when server reports empty inventory', async () => {
+    mockFetchSuccess(0);
+
+    const deletions: IDeletionEntry[] = [{ guid: 'c1', type: 1, level: 5, amount: 3 }];
+    const result = await deleteInventoryItems(deletions);
+
+    expect(result).toEqual({ total: 0 });
+  });
+
+  test('calls onGroupDeleted after each successful group with its entries and server total', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'p1', a: 5, f: 0 }]),
+    );
+    const events: string[] = [];
+    let callCount = 0;
+    mockFetch.mockImplementation(() => {
+      callCount++;
+      events.push(`fetch:${callCount}`);
+      const total = callCount === 1 ? 95 : 90;
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ count: { total } }),
+      });
+    });
+
+    const firstCore: IDeletionEntry = { guid: 'c1', type: 1, level: 3, amount: 5 };
+    const referenceEntry: IDeletionEntry = {
+      guid: 'r1',
+      type: 3,
+      level: null,
+      amount: 5,
+      pointGuid: 'p1',
+    };
+    const secondCore: IDeletionEntry = { guid: 'c2', type: 1, level: 5, amount: 2 };
+    const onGroupDeleted = jest.fn((deletedGroup: readonly IDeletionEntry[], total: number) => {
+      events.push(`callback:${deletedGroup[0].type}:${total}`);
+    });
+
+    const result = await deleteInventoryItems([firstCore, referenceEntry, secondCore], {
+      onGroupDeleted,
+    });
+
+    expect(result).toEqual({ total: 90 });
+    expect(onGroupDeleted).toHaveBeenCalledTimes(2);
+    expect(onGroupDeleted).toHaveBeenNthCalledWith(1, [firstCore, secondCore], 95);
+    expect(onGroupDeleted).toHaveBeenNthCalledWith(2, [referenceEntry], 90);
+    expect(events).toEqual(['fetch:1', 'callback:1:95', 'fetch:2', 'callback:3:90']);
+  });
+
+  test('calls onGroupDeleted only for succeeded group when next group fails with HTTP 429', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'p1', a: 5, f: 0 }]),
+    );
+    let callCount = 0;
+    mockFetch.mockImplementation(() => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ count: { total: 2500 } }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 429 });
+    });
+
+    const coreEntry: IDeletionEntry = { guid: 'c1', type: 1, level: 5, amount: 3 };
+    const referenceEntry: IDeletionEntry = {
+      guid: 'r1',
+      type: 3,
+      level: null,
+      amount: 5,
+      pointGuid: 'p1',
+    };
+    const onGroupDeleted = jest.fn();
+
+    await expect(
+      deleteInventoryItems([coreEntry, referenceEntry], { onGroupDeleted }),
+    ).rejects.toThrow('HTTP 429');
+
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledWith([coreEntry], 2500);
+  });
+
+  test('does not call onGroupDeleted on empty deletions or first-group failure', async () => {
+    const onGroupDeleted = jest.fn();
+
+    const emptyResult = await deleteInventoryItems([], { onGroupDeleted });
+    expect(emptyResult).toEqual({ total: null });
+    expect(onGroupDeleted).not.toHaveBeenCalled();
+
+    mockFetchError('Inventory locked');
+    const deletions: IDeletionEntry[] = [{ guid: 'c1', type: 1, level: 5, amount: 1 }];
+    await expect(deleteInventoryItems(deletions, { onGroupDeleted })).rejects.toThrow(
+      'Inventory locked',
+    );
+    expect(onGroupDeleted).not.toHaveBeenCalled();
+  });
+
   test('aggregates amounts for same guid', async () => {
     mockFetchSuccess(90);
 

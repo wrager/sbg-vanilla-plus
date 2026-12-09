@@ -409,7 +409,7 @@ async function runSlowDelete(): Promise<void> {
       if (refPointGuids.length > 0) {
         void syncRefsCountForPoints(refPointGuids);
       }
-      if (result.total > 0) {
+      if (result.total !== null && result.total >= 0) {
         updateDomInventoryCount(result.total);
       }
       progress.close();
