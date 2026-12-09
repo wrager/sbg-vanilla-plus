@@ -958,6 +958,52 @@ describe('inventoryCleanup module', () => {
     consoleSpy.mockRestore();
   });
 
+  test('updates DOM inventory count to "0" when inventory becomes empty', async () => {
+    const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ count: { total: 0 } }),
+    });
+
+    const invElement = document.createElement('span');
+    invElement.id = 'self-info__inv';
+    invElement.textContent = '2950';
+    document.body.appendChild(invElement);
+
+    const limElement = document.createElement('span');
+    limElement.id = 'self-info__inv-lim';
+    limElement.textContent = '3000';
+    document.body.appendChild(limElement);
+
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+
+    localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+    void inventoryCleanup.enable();
+
+    const button = document.createElement('button');
+    button.id = 'discover';
+    document.body.appendChild(button);
+    button.click();
+    simulateDiscoverResponse();
+
+    await flushPromises();
+
+    expect(invElement.textContent).toBe('0');
+
+    void inventoryCleanup.disable();
+    invElement.remove();
+    limElement.remove();
+    button.remove();
+    document.querySelector('.svp-toast')?.remove();
+    localStorage.removeItem('inventory-cache');
+    localStorage.removeItem('svp_inventoryCleanup');
+    consoleSpy.mockRestore();
+  });
+
   test('no cleanup when discover button is disabled', async () => {
     const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
 

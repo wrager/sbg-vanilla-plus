@@ -407,6 +407,22 @@ describe('deleteInventoryItems', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  test('returns total: null without fetching when deletions list is empty', async () => {
+    const result = await deleteInventoryItems([]);
+
+    expect(result).toEqual({ total: null });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test('returns total: 0 when server reports empty inventory', async () => {
+    mockFetchSuccess(0);
+
+    const deletions: IDeletionEntry[] = [{ guid: 'c1', type: 1, level: 5, amount: 3 }];
+    const result = await deleteInventoryItems(deletions);
+
+    expect(result).toEqual({ total: 0 });
+  });
+
   test('aggregates amounts for same guid', async () => {
     mockFetchSuccess(90);
 

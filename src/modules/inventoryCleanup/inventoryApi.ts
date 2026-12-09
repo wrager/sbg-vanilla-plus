@@ -10,7 +10,7 @@ import { isInventoryItem, isInventoryReference } from '../../core/inventoryTypes
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
 export interface IDeleteResult {
-  total: number;
+  total: number | null;
 }
 
 /**
@@ -103,7 +103,7 @@ export async function deleteInventoryItems(
   }
 
   const grouped = groupByType(deletions);
-  let lastTotal = 0;
+  let lastTotal: number | null = null;
 
   for (const [type, selection] of grouped) {
     const response = await fetch('/api/inventory', {
