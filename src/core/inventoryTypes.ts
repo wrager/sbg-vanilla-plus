@@ -51,6 +51,10 @@ export const MARK_FLAG_BITS = {
   locked: 0b10,
 } as const satisfies Record<MarkFlag, number>;
 
+export function isKnownReferenceProtectionFlag(value: unknown): value is 0 | 1 | 2 | 3 | null {
+  return value === null || value === 0 || value === 1 || value === 2 || value === 3;
+}
+
 /** Полные данные ключа из inventory-cache (включая координаты и название точки). */
 export interface IInventoryReferenceFull extends IInventoryReference {
   c: [number, number];

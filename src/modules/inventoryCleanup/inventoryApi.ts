@@ -2,10 +2,12 @@ import type { IDeletionEntry } from './cleanupCalculator';
 import { ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
 import {
   INVENTORY_CACHE_KEY,
+  areReferenceStacksDeletable,
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
   readInventoryCache,
 } from '../../core/inventoryCache';
+import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { isRecord } from '../../core/isRecord';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
@@ -46,71 +48,104 @@ function buildAuthHeaders(): Record<string, string> {
   };
 }
 
-function groupByType(deletions: readonly IDeletionEntry[]): Map<number, Record<string, number>> {
-  const grouped = new Map<number, Record<string, number>>();
+function groupByType(deletions: readonly IDeletionEntry[]): Map<number, IDeletionEntry[]> {
+  const grouped = new Map<number, IDeletionEntry[]>();
   for (const entry of deletions) {
-    let selection = grouped.get(entry.type);
-    if (!selection) {
-      selection = {};
-      grouped.set(entry.type, selection);
+    const group = grouped.get(entry.type);
+    if (group) {
+      group.push(entry);
+    } else {
+      grouped.set(entry.type, [entry]);
     }
-    selection[entry.guid] = (selection[entry.guid] ?? 0) + entry.amount;
   }
   return grouped;
+}
+
+function sumDeletionAmounts(entries: readonly IDeletionEntry[]): Map<string, number> {
+  const amounts = new Map<string, number>();
+  for (const entry of entries) {
+    amounts.set(entry.guid, (amounts.get(entry.guid) ?? 0) + entry.amount);
+  }
+  return amounts;
 }
 
 /** Типы предметов, удаление которых разрешено. Спецпредметы (вёники) защищены. */
 const DELETABLE_TYPES = new Set([ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE]);
 
-export async function deleteInventoryItems(
-  deletions: readonly IDeletionEntry[],
-): Promise<IDeleteResult> {
-  const hasReferences = deletions.some((entry) => entry.type === ITEM_TYPE_REFERENCE);
-
-  // Финальный guard для lock/favorite-флагов: перечитываем СВЕЖИЙ
-  // inventory-cache (он мог обновиться между расчётом deletions и этим
-  // вызовом — пользователь нажал замок или звёздочку прямо во время
-  // cleanup'а, или сервер вернул новые `f` в ответе на discover). Если точка
-  // теперь заблокирована или в избранном (lock или favorite) - удаление её ключей блокируется.
-  const freshCache = hasReferences ? readInventoryCache() : [];
-  const freshProtectedPointGuids = hasReferences
-    ? buildProtectedPointGuids(freshCache)
-    : new Set<string>();
-  // Удаление ключей разрешено только если ВСЕ реф-стопки в свежем кэше имеют
-  // поле `f` (см. `isProtectionFlagSupportAvailable`). Симметрично с
-  // cleanupCalculator, slowRefsDelete и refsOnMap.handleDeleteClick.
-  if (hasReferences && !isProtectionFlagSupportAvailable(freshCache)) {
-    throw new Error(
-      'Удаление ключей запрещено: нативная семантика lock/favorite недоступна (guard)',
+export class InventoryDeletionBlockedError extends Error {
+  constructor(public readonly reason: 'version' | 'marks') {
+    super(
+      reason === 'version'
+        ? 'Удаление предметов запрещено на непроверенной версии SBG'
+        : 'Удаление ключей запрещено: нативная семантика lock/favorite недоступна',
     );
   }
+}
 
+function assertInventoryDeletionVersionSupported(): void {
+  if (!isSbgVersionSupportedForInventoryDeletion())
+    throw new InventoryDeletionBlockedError('version');
+}
+
+function assertReferenceDeletionAllowed(deletions: readonly IDeletionEntry[]): void {
+  const freshCache = readInventoryCache();
+  if (!isProtectionFlagSupportAvailable(freshCache))
+    throw new InventoryDeletionBlockedError('marks');
+
+  const pointGuids = new Map<string, string>();
   for (const entry of deletions) {
-    if (!DELETABLE_TYPES.has(entry.type)) {
-      throw new Error(`Удаление предметов типа ${entry.type} запрещено`);
+    if (entry.pointGuid === undefined) {
+      throw new Error(`Ключ ${entry.guid} без pointGuid не может быть удалён`);
     }
-    if (entry.type === ITEM_TYPE_REFERENCE) {
-      if (entry.pointGuid === undefined) {
-        throw new Error(
-          `Ключ ${entry.guid} без pointGuid не может быть удалён (guard lock/favorite)`,
-        );
-      }
-      if (freshProtectedPointGuids.has(entry.pointGuid)) {
-        throw new Error(
-          `Ключ от заблокированной или избранной точки ${entry.pointGuid} не может быть удалён (guard lock/favorite)`,
-        );
-      }
+    const confirmedPoint = pointGuids.get(entry.guid);
+    if (confirmedPoint !== undefined && confirmedPoint !== entry.pointGuid) {
+      throw new Error(`Не удалось сопоставить ключ ${entry.guid} с одной точкой`);
+    }
+    pointGuids.set(entry.guid, entry.pointGuid);
+  }
+
+  if (areReferenceStacksDeletable(freshCache, [...pointGuids.keys()], pointGuids)) return;
+
+  const protectedPoints = buildProtectedPointGuids(freshCache);
+  for (const pointGuid of pointGuids.values()) {
+    if (protectedPoints.has(pointGuid)) {
+      throw new Error(
+        `Ключ от заблокированной или избранной точки ${pointGuid} не может быть удалён`,
+      );
+    }
+  }
+  throw new Error('Не удалось подтвердить, что выбранные ключи можно удалить');
+}
+
+export async function deleteInventoryItems(
+  deletions: readonly IDeletionEntry[],
+  onGroupDeleted?: (deletions: readonly IDeletionEntry[], total: number) => void,
+): Promise<IDeleteResult> {
+  if (deletions.length === 0) return { total: 0 };
+  assertInventoryDeletionVersionSupported();
+
+  const grouped = groupByType(deletions);
+  for (const type of grouped.keys()) {
+    if (!DELETABLE_TYPES.has(type)) {
+      throw new Error(`Удаление предметов типа ${type} запрещено`);
     }
   }
 
-  const grouped = groupByType(deletions);
-  let lastTotal = 0;
+  const references = grouped.get(ITEM_TYPE_REFERENCE);
+  if (references) assertReferenceDeletionAllowed(references);
 
-  for (const [type, selection] of grouped) {
+  let lastTotal = 0;
+  for (const [type, entries] of grouped) {
+    assertInventoryDeletionVersionSupported();
+    // Пока сервер удаляет другие предметы, кэш может получить новые отметки.
+    if (type === ITEM_TYPE_REFERENCE) assertReferenceDeletionAllowed(entries);
     const response = await fetch('/api/inventory', {
       method: 'DELETE',
       headers: buildAuthHeaders(),
-      body: JSON.stringify({ selection, tab: type }),
+      body: JSON.stringify({
+        selection: Object.fromEntries(sumDeletionAmounts(entries)),
+        tab: type,
+      }),
     });
 
     if (!response.ok) {
@@ -135,6 +170,7 @@ export async function deleteInventoryItems(
     }
 
     lastTotal = total;
+    onGroupDeleted?.(entries, total);
   }
 
   return { total: lastTotal };
@@ -207,9 +243,9 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
     return;
   }
 
-  const deletedByGuid = new Map<string, number>();
-  for (const entry of deletions) {
-    deletedByGuid.set(entry.guid, (deletedByGuid.get(entry.guid) ?? 0) + entry.amount);
+  const deletedByType = new Map<number, Map<string, number>>();
+  for (const [type, entries] of groupByType(deletions)) {
+    deletedByType.set(type, sumDeletionAmounts(entries));
   }
 
   /*
@@ -219,11 +255,16 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
    */
   const remaining: unknown[] = [];
   for (const item of parsed) {
-    if (!isRecord(item) || typeof item.g !== 'string' || typeof item.a !== 'number') {
+    if (
+      !isRecord(item) ||
+      typeof item.t !== 'number' ||
+      typeof item.g !== 'string' ||
+      typeof item.a !== 'number'
+    ) {
       remaining.push(item);
       continue;
     }
-    const deletedAmount = deletedByGuid.get(item.g);
+    const deletedAmount = deletedByType.get(item.t)?.get(item.g);
     if (deletedAmount === undefined) {
       remaining.push(item);
       continue;

@@ -4,7 +4,9 @@ import { isRecord } from '../../core/isRecord';
 import { t } from '../../core/l10n';
 import { getOlMap } from '../../core/olMap';
 import type { IOlFeature, IOlMap, IOlLayer, IOlMapEvent, IOlVectorSource } from '../../core/olMap';
+import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
 import {
+  areReferenceStacksDeletable,
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   isProtectionFlagSupportAvailable,
@@ -1331,14 +1333,13 @@ function sumAmount(features: IOlFeature[]): number {
  * чтение inventory-cache на вызов: lockedSet/favoritedSet/inventoryTotals
  * строятся из общего массива стопок, чтобы сэкономить на повторных JSON.parse.
  */
-function buildClassificationContext(): {
+function buildClassificationContext(cache: readonly unknown[] = readInventoryCache()): {
   mode: OwnTeamMode;
   playerTeam: number | null;
   lockedPointGuids: ReadonlySet<string>;
   favoritedPointGuids: ReadonlySet<string>;
   inventoryTotals: ReadonlyMap<string, number>;
 } {
-  const cache = readInventoryCache();
   const lockedPointGuids = buildLockedPointGuids(cache);
   const favoritedPointGuids = buildFavoritedPointGuids(cache);
   const inventoryTotals = new Map<string, number>();
@@ -1393,7 +1394,10 @@ function refreshFeatureClassifications(): void {
  * строятся ВСЕ зависимые UI-выводы (счётчики, тост, иконки), чтобы исключить
  * рассинхрон между «что вижу в сводке» / «что удалится» / «что нарисовано».
  */
-function classifySelection(selected: IOlFeature[]): {
+function classifySelection(
+  selected: IOlFeature[],
+  cache?: readonly unknown[],
+): {
   classifications: Map<IOlFeature, IFeatureClassification>;
   lockBucket: IOlFeature[];
   favoriteBucket: IOlFeature[];
@@ -1402,7 +1406,7 @@ function classifySelection(selected: IOlFeature[]): {
   keepOneBucket: IOlFeature[];
   payload: Map<IOlFeature, number>;
 } {
-  const context = buildClassificationContext();
+  const context = buildClassificationContext(cache);
   const classifications = classifyFeatures(selected, context);
   const lockBucket: IOlFeature[] = [];
   const favoriteBucket: IOlFeature[] = [];
@@ -1448,18 +1452,17 @@ function classifySelection(selected: IOlFeature[]): {
   };
 }
 
-/**
- * Pre-flight guards для DELETE. Возвращает true, если все условия выполнены и
- * можно собирать payload; false - если показал тост и удаление надо прервать.
- *
- * Защищаемые инварианты:
- * - protective-mode + загружается команда хотя бы одной выбранной точки -
- *   до резолва точка с team=undefined могла бы попасть в payload.
- * - mix-кэш (часть стопок без поля `f`) - нельзя полагаться на нативный
- *   lock, точка по факту locked может быть удалена вслепую.
- * - protective-mode + playerTeam=null - режим заявлен, выполнить нельзя.
- */
-function validateDeleteAllowed(protectiveMode: boolean): boolean {
+function showKeyDeletionUnavailable(): void {
+  showToast(
+    t({
+      en: 'Key deletion is unavailable. Could not verify which keys are locked or starred.',
+      ru: 'Удаление ключей недоступно. Не удалось проверить, какие ключи отмечены замочком или звёздочкой.',
+    }),
+    { type: 'error' },
+  );
+}
+
+function validateDeleteAllowed(protectiveMode: boolean, cache: readonly unknown[]): boolean {
   if (maybeToastLegacyMigrationBlock()) return false;
   if (protectiveMode && hasSelectedPointsLoadingTeam()) {
     showToast(
@@ -1470,14 +1473,8 @@ function validateDeleteAllowed(protectiveMode: boolean): boolean {
     );
     return false;
   }
-  if (!isProtectionFlagSupportAvailable(readInventoryCache())) {
-    showToast(
-      t({
-        en: 'Native lock/favorite protection unavailable: server returned no f-flags. Deletion blocked.',
-        ru: 'Нативная защита замочком или звёздочкой недоступна: сервер не отдал поле f. Удаление заблокировано.',
-      }),
-      { type: 'error' },
-    );
+  if (!isProtectionFlagSupportAvailable(cache)) {
+    showKeyDeletionUnavailable();
     return false;
   }
   if (protectiveMode && getPlayerTeam() === null) {
@@ -1495,6 +1492,7 @@ function validateDeleteAllowed(protectiveMode: boolean): boolean {
 
 interface IDeletePlan {
   items: Record<string, number>;
+  pointGuidsByItemGuid: Map<string, string>;
   fullyDeletedGuids: Set<string>;
   partialUpdates: Map<string, number>;
   pointsInPayload: Set<string>;
@@ -1508,6 +1506,7 @@ interface IDeletePlan {
  */
 function buildDeletePlan(payload: Map<IOlFeature, number>): IDeletePlan {
   const items: Record<string, number> = {};
+  const pointGuidsByItemGuid = new Map<string, string>();
   const fullyDeletedGuids = new Set<string>();
   const partialUpdates = new Map<string, number>();
   const pointsInPayload = new Set<string>();
@@ -1520,13 +1519,21 @@ function buildDeletePlan(payload: Map<IOlFeature, number>): IDeletePlan {
     const amount = getAmount(feature);
     if (typeof id !== 'string' || amount <= 0) continue;
     items[id] = deleteAmount;
+    if (guid !== null) pointGuidsByItemGuid.set(id, guid);
     if (deleteAmount >= amount) {
       fullyDeletedGuids.add(id);
     } else {
       partialUpdates.set(id, amount - deleteAmount);
     }
   }
-  return { items, fullyDeletedGuids, partialUpdates, pointsInPayload, overallToDelete };
+  return {
+    items,
+    pointGuidsByItemGuid,
+    fullyDeletedGuids,
+    partialUpdates,
+    pointsInPayload,
+    overallToDelete,
+  };
 }
 
 /**
@@ -1566,18 +1573,19 @@ function applyDeletionLocally(
 }
 
 async function handleDeleteClick(): Promise<void> {
-  if (!refsSource) return;
+  if (!refsSource || !isSbgVersionSupportedForInventoryDeletion()) return;
   const selected = refsSource.getFeatures().filter(isFeatureSelected);
   if (selected.length === 0) return;
 
   const protectiveMode = ownTeamMode === 'keep' || ownTeamMode === 'keepOne';
-  if (!validateDeleteAllowed(protectiveMode)) return;
+  const cache = readInventoryCache();
+  if (!validateDeleteAllowed(protectiveMode, cache)) return;
 
   // Единый источник: классификатор делит выделение на bucket'ы lock / favorite /
   // own / unknown / keepOne и собирает DELETE-payload. UI-сводка уже использует
   // тот же путь, поэтому "что вижу" = "что удалится".
   const { lockBucket, favoriteBucket, ownBucket, unknownBucket, keepOneBucket, payload } =
-    classifySelection(selected);
+    classifySelection(selected, cache);
 
   if (payload.size === 0) {
     showToast(
@@ -1602,19 +1610,10 @@ async function handleDeleteClick(): Promise<void> {
   if (trashButton) trashButton.disabled = true;
 
   try {
-    // Race-protection: между confirm() и DELETE кэш мог обновиться -
-    // пользователь параллельно нажал нативный замочек или звёздочку,
-    // или сервер прислал обновлённый кэш с новым `f` в ответе на другой
-    // запрос (discover, marks). На mix-кэше после confirm блокируем
-    // целиком, симметрично с pre-confirm guard.
-    if (!isProtectionFlagSupportAvailable(readInventoryCache())) {
-      showToast(
-        t({
-          en: 'Native lock/favorite protection unavailable: server returned no f-flags. Deletion blocked.',
-          ru: 'Нативная защита замочком или звёздочкой недоступна: сервер не отдал поле f. Удаление заблокировано.',
-        }),
-        { type: 'error' },
-      );
+    if (!isSbgVersionSupportedForInventoryDeletion()) return;
+    const freshCache = readInventoryCache();
+    if (!isProtectionFlagSupportAvailable(freshCache)) {
+      showKeyDeletionUnavailable();
       return;
     }
     // Удержание однонаправленное: берём fresh classifier и удаляем точки, которые
@@ -1630,7 +1629,7 @@ async function handleDeleteClick(): Promise<void> {
     // подтверждённой картины. Теперь берём пересечение исходного payload (то,
     // что пользователь подтверждал) и fresh.payload (актуальные deletable
     // стопки): любой fresh non-deletable bucket автоматически выпадает.
-    const fresh = classifySelection(selected);
+    const fresh = classifySelection(selected, freshCache);
     const originalGuids = new Set<string>();
     for (const feature of payload.keys()) {
       const guid = getPointGuid(feature);
@@ -1654,6 +1653,16 @@ async function handleDeleteClick(): Promise<void> {
       return;
     }
     const freshPlan = buildDeletePlan(filteredPayload);
+    if (
+      !areReferenceStacksDeletable(
+        freshCache,
+        Object.keys(freshPlan.items),
+        freshPlan.pointGuidsByItemGuid,
+      )
+    ) {
+      showKeyDeletionUnavailable();
+      return;
+    }
     const response = await deleteRefsFromServer(freshPlan.items);
     if (response.error) {
       console.error(`[SVP] ${MODULE_ID}: deletion error:`, response.error);

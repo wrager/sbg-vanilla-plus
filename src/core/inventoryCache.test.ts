@@ -3,6 +3,7 @@ import {
   readInventoryCache,
   readInventoryReferences,
   readFullInventoryReferences,
+  areReferenceStacksDeletable,
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   buildProtectedPointGuids,
@@ -304,6 +305,34 @@ describe('buildProtectedPointGuids', () => {
 });
 
 describe('isProtectionFlagSupportAvailable', () => {
+  test.each([4, -1, 'lock', { locked: true }])(
+    'отклоняет незнакомую отметку %p в сыром кэше',
+    (flag) => {
+      const items = [
+        ref('open', 'point-a', 5, 0),
+        { g: 'changed', t: 3, l: 'point-a', a: 2, f: flag },
+      ];
+      expect(isProtectionFlagSupportAvailable(items)).toBe(false);
+    },
+  );
+
+  test('сырая запись ключа с изменившейся схемой блокирует защиту', () => {
+    const items = [
+      ref('open', 'point-a', 5, 0),
+      { g: 'changed', t: 3, l: { guid: 'point-a' }, a: 2, f: 2 },
+    ];
+    expect(isProtectionFlagSupportAvailable(items)).toBe(false);
+  });
+
+  test('неизвестное целое видно при чтении, его биты не считаются отметками', () => {
+    const item = { g: 'ref', t: 3, l: 'point-a', a: 2, c: [30, 50], ti: 'Тестовая точка', f: 7 };
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify([item]));
+
+    expect(readFullInventoryReferences()).toEqual([item]);
+    expect(buildLockedPointGuids([item]).size).toBe(0);
+    expect(buildFavoritedPointGuids([item]).size).toBe(0);
+  });
+
   test('empty ref set: false (no evidence)', () => {
     expect(isProtectionFlagSupportAvailable([])).toBe(false);
   });
@@ -353,4 +382,57 @@ describe('isProtectionFlagSupportAvailable', () => {
     ];
     expect(isProtectionFlagSupportAvailable(items)).toBe(false);
   });
+});
+
+describe('синтетические снимки форматов inventory-cache', () => {
+  test.each([
+    {
+      version: '0.6.1',
+      items: [
+        { g: 'core-1', t: 1, l: 1, a: 3 },
+        { g: 'key-1', t: 3, l: 'point-1', a: 2, c: [10, 20], ti: 'Тестовая точка 1', f: 0 },
+        { g: 'key-2', t: 3, l: 'point-1', a: 1, c: [10, 20], ti: 'Тестовая точка 1', f: 1 },
+      ],
+      deletable: [],
+      protectedPoints: ['point-1'],
+    },
+    {
+      version: '0.7.1',
+      items: [
+        { g: 'cat-1', t: 2, l: 2, a: 4 },
+        { g: 'key-1', t: 3, l: 'point-1', a: 6, c: [10, 20], ti: 'Тестовая точка 1', f: 0 },
+        { g: 'key-2', t: 3, l: 'point-2', a: 1, c: [11, 21], ti: 'Тестовая точка 2', f: 2 },
+      ],
+      deletable: ['key-1'],
+      protectedPoints: ['point-2'],
+    },
+    {
+      version: '0.7.2',
+      items: [
+        { g: 'other-1', t: 6, l: 1, a: 2 },
+        { g: 'key-1', t: 3, l: 'point-1', a: 4, c: [10, 20], ti: 'Тестовая точка 1', f: null },
+        { g: 'key-2', t: 3, l: 'point-2', a: 3, c: [11, 21], ti: 'Тестовая точка 2', f: 3 },
+        { g: 'key-3', t: 3, l: 'point-2', a: 2, c: [11, 21], ti: 'Тестовая точка 2', f: null },
+      ],
+      deletable: ['key-1'],
+      protectedPoints: ['point-2'],
+    },
+  ])(
+    'распознаёт отметки версии $version и сохраняет все записи',
+    ({ items, deletable, protectedPoints }) => {
+      const cache = JSON.stringify(items);
+      localStorage.setItem(INVENTORY_CACHE_KEY, cache);
+      const rawItems = readInventoryCache();
+
+      expect(rawItems).toEqual(items);
+      expect(isProtectionFlagSupportAvailable(rawItems)).toBe(true);
+      expect([...buildProtectedPointGuids(rawItems)]).toEqual(protectedPoints);
+      expect(
+        readFullInventoryReferences()
+          .filter((item) => areReferenceStacksDeletable(rawItems, [item.g]))
+          .map((item) => item.g),
+      ).toEqual(deletable);
+      expect(localStorage.getItem(INVENTORY_CACHE_KEY)).toBe(cache);
+    },
+  );
 });

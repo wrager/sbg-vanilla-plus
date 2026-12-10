@@ -389,6 +389,24 @@ describe('migrationUi: runFlow lock-migration-done при пустом toSend', 
     expect(isLockMigrationDone()).toBe(true);
   });
 
+  test('ключи с неизвестной отметкой не считаются перенесёнными, а предупреждение показывает точку', async () => {
+    await seedFavorites([
+      { guid: 'p1', cooldown: null },
+      { guid: 'no-keys', cooldown: null },
+    ]);
+    await loadFavorites();
+    setInventoryCache([{ g: 's1', t: 3, l: 'p1', a: 5, f: 6, ti: 'Alpha', c: [0, 0] }]);
+    const alertSpy = jest.spyOn(window, 'alert').mockImplementation();
+    try {
+      clickLockedMigration(openMigrationPanel());
+
+      expect(isLockMigrationDone()).toBe(false);
+      expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('Alpha'));
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
   test('flag = favorite + alreadyApplied > 0: флаг НЕ ставится (favorite не снимает блок)', async () => {
     await seedFavorites([{ guid: 'p1', cooldown: null }]);
     await loadFavorites();
@@ -472,6 +490,42 @@ describe('migrationUi: e2e успешная миграция в locked выст�
 
   afterEach(() => {
     window.fetch = originalFetch;
+  });
+
+  test('смешанный инвентарь переносит известные ключи, но не подтверждает завершение', async () => {
+    await seedFavorites([{ guid: 'p1', cooldown: null }]);
+    await loadFavorites();
+    setInventoryCache([
+      { g: 'unknown', t: 3, l: 'p1', a: 5, f: 6, ti: 'Alpha', c: [0, 0] },
+      { g: 'known', t: 3, l: 'p1', a: 5, f: 0, ti: 'Alpha', c: [0, 0] },
+    ]);
+    mockFetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ result: true }) });
+    const alertSpy = jest.spyOn(window, 'alert').mockImplementation();
+    try {
+      const panel = openMigrationPanel();
+      const lockButton = panel.querySelector<HTMLButtonElement>(
+        '.svp-migration-action[data-flag="locked"]',
+      );
+      if (!lockButton) throw new Error('locked button missing');
+      lockButton.click();
+
+      for (let i = 0; i < 50; i++) {
+        if (!lockButton.disabled) break;
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      }
+      expect(lockButton.disabled).toBe(false);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/marks',
+        expect.objectContaining({ body: JSON.stringify({ guid: 'known', flag: 'locked' }) }),
+      );
+      expect(isLockMigrationDone()).toBe(false);
+      expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('Alpha'));
+    } finally {
+      alertSpy.mockRestore();
+    }
   });
 
   test('одна стопка, fetch -> {result:true} -> runFlow завершается success -> lock-migration-done выставлен', async () => {
