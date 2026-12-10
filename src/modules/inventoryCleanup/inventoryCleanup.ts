@@ -1,16 +1,19 @@
 import type { IFeatureModule } from '../../core/moduleRegistry';
-import { INVENTORY_CACHE_KEY } from '../../core/inventoryCache';
+import {
+  INVENTORY_CACHE_KEY,
+  isProtectionFlagSupportAvailable,
+  readInventoryCache,
+} from '../../core/inventoryCache';
+import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
 import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDeletionMigrationGate';
-// favoritesStore импортируется только для определения migrationPending — сам
-// legacy список SVP/CUI участвует только в favoritesMigration. inventoryCleanup
-// здесь использует список только как сигнал «миграция ещё не сделана».
-import { parseInventoryCache } from './inventoryParser';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
+import type { ICleanupLimits } from './cleanupSettings';
 import { loadCleanupSettings } from './cleanupSettings';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { installNativeGarbageGuard, uninstallNativeGarbageGuard } from './nativeGarbageGuard';
 import {
   deleteInventoryItems,
+  InventoryDeletionBlockedError,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -19,6 +22,7 @@ import { installSlowRefsDelete, uninstallSlowRefsDelete } from './slowRefsDelete
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
 import { isRecord } from '../../core/isRecord';
+import { t } from '../../core/l10n';
 import { showToast } from '../../core/toast';
 
 const MODULE_ID = 'inventoryCleanup';
@@ -67,7 +71,18 @@ async function runCleanup(): Promise<void> {
   }
 }
 
+function showSkippedKeysToast(): void {
+  showToast(
+    t({
+      en: 'Auto-cleanup skipped keys: could not verify favorites and locks.',
+      ru: 'Автоочистка пропустила ключи: не удалось проверить звёздочки и замочки.',
+    }),
+    { type: 'error' },
+  );
+}
+
 async function runCleanupImpl(): Promise<void> {
+  if (!isSbgVersionSupportedForInventoryDeletion()) return;
   const settings = loadCleanupSettings();
 
   const currentCount = readDebugInvCount() ?? readDomNumber('self-info__inv');
@@ -82,7 +97,7 @@ async function runCleanupImpl(): Promise<void> {
     return;
   }
 
-  const items = parseInventoryCache();
+  const items = readInventoryCache();
   if (items.length === 0) return;
 
   // Удержание ключей: ключи заблокированных и избранных точек (lock 0b10 или
@@ -108,9 +123,17 @@ async function runCleanupImpl(): Promise<void> {
   // - модуль активен, snapshot готов, legacy пустой - блок снимаем, нечего
   //   удерживать.
   const blockReferences = isReferenceMassDeleteBlockedByLegacyMigration();
-  const limitsForRun = blockReferences
-    ? { ...settings.limits, referencesMode: 'off' as const }
+  const limitsForRun: ICleanupLimits = blockReferences
+    ? { ...settings.limits, referencesMode: 'off' }
     : settings.limits;
+  if (
+    limitsForRun.referencesMode === 'fast' &&
+    limitsForRun.referencesFastLimit !== -1 &&
+    items.some((item) => isRecord(item) && item.t === ITEM_TYPE_REFERENCE) &&
+    !isProtectionFlagSupportAvailable(items)
+  ) {
+    showSkippedKeysToast();
+  }
   const deletions = calculateDeletions(items, limitsForRun);
   if (deletions.length === 0) return;
 
@@ -123,25 +146,23 @@ async function runCleanupImpl(): Promise<void> {
   );
 
   try {
-    // Финальный guard: deleteInventoryItems перечитает свежий inventory-cache
-    // и проверит, что все удаляемые ключи всё ещё не относятся к заблокированным
-    // или избранным точкам (lock 0b10 или favorite 0b01 поля f).
-    const result = await deleteInventoryItems(deletions);
-    updateInventoryCache(deletions);
+    await deleteInventoryItems(deletions, (confirmedDeletions, total) => {
+      updateInventoryCache(confirmedDeletions);
+      const refPointGuids = collectRefPointGuids(confirmedDeletions);
+      if (refPointGuids.length > 0) {
+        void syncRefsCountForPoints(refPointGuids);
+      }
+      if (total > 0) {
+        updateDomInventoryCount(total);
+      }
+    });
     updatePointRefCount();
-    // Синхронизация счётчика ключей на подписи точек на карте: после удаления
-    // ключей `highlight['7']` на feature остаётся stale (как и после discover -
-    // см. refsLayerSync). Один вызов с уникальными pointGuid из
-    // удалений - агрегатно для всех затронутых точек.
-    const refPointGuids = collectRefPointGuids(deletions);
-    if (refPointGuids.length > 0) {
-      void syncRefsCountForPoints(refPointGuids);
-    }
-    if (result.total > 0) {
-      updateDomInventoryCount(result.total);
-    }
     showToast(`Очистка (${totalAmount}): ${summary}`);
   } catch (error) {
+    if (error instanceof InventoryDeletionBlockedError) {
+      if (error.reason === 'marks') showSkippedKeysToast();
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
     showToast(`Ошибка очистки: ${message}`, { type: 'error' });

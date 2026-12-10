@@ -78,7 +78,8 @@
 
 - **Замочек (нативный SBG 0.6.1)** — ключи locked-точек игнорируются при удалении даже если выбраны. lock-семантика per-point: одна locked-стопка удерживает ВСЕ стопки точки. Действует независимо от режима radio.
 - **Звёздочка (нативный SBG 0.6.1)** — точки с favorite-флагом (бит 0b01 поля `f`) удерживаются аналогично lock. Семантика общая через `core/inventoryCache.buildProtectedPointGuids` (lock OR favorite); классификатор `classifyFeatures` разделяет их на bucket'ы `lockedProtected` и `favoriteProtected`, чтобы строки сводки и тосты различали причину удержания для пользователя.
-- **Vanilla-кэш 0.6.0 / mix-кэш** — если хотя бы одна ref-стопка пришла без поля `f` (старая версия сервера или частичная отдача), `isProtectionFlagSupportAvailable` возвращает `false` и удаление через viewer блокируется целиком с тостом. Симметрично с `cleanupCalculator`, `slowRefsDelete` и `inventoryApi.deleteInventoryItems`.
+- **Версия игры.** Удаление доступно на проверенной версии. Просмотр ключей на карте доступен и при блокировке удаления.
+- **Отметки ключей.** Если хотя бы у одной сырой записи `t=3` нарушена схема или значение `f` не входит в список `null, 0, 1, 2, 3`, удаление блокируется с тостом. Ключ с незнакомым целым `f` остаётся видимым. Перед запросом карта проверяет выбранные GUID и защиту их точек по свежему кэшу.
 - **Migration gate** — пока не завершена миграция legacy SVP/CUI-избранных в нативный lock (`refsDeletionMigrationGate.isReferenceMassDeleteBlockedByLegacyMigration`), кнопка «На карте» скрыта, открытие viewer'а блокируется тостом, удаление через trash блокируется первым `validateDeleteAllowed`-guard'ом. Симметрия с `inventoryCleanup` и `slowRefsDelete`: до миграции в `inventory-cache` нет f-флагов на legacy-точках, и удаление по кэшу могло бы пройти мимо замочка/звёздочки.
 - **Race-protection** — между `confirm()` и DELETE кэш может обновиться (игрок параллельно нажал нативный замочек или звёздочку, сервер прислал обновлённый `f` в ответе на `discover`/`marks`). После confirm повторно вызывается `classifySelection(selected)` на свежем кэше; если payload стал пустым — DELETE отменяется с тостом «Все выбранные ключи стали избранными или заблокированными до удаления».
 - **Режим radio** — определяет, что делать с точками своей команды (см. выше).
@@ -151,3 +152,5 @@ Active pull через `/api/point` worker батчами по 5 (sleep 100 мс
 - `core/playerTeam` — `getPlayerTeam()` для определения своей команды.
 - `core/refsHighlightSync` — после успешного удаления ключей вызывается `syncRefsCountForPoints` для актуализации подписи на основной карте.
 - `refsLayerSync` — использует тот же паттерн monkey-patch `window.fetch` (для `/api/discover`); refsOnMap перехватывает `/api/inview`, цепочка hook'ов не конфликтует.
+
+🤖 Generated with GPT 6.2 Sol

@@ -4,6 +4,11 @@ import {
   refsOnMap,
   uninstallInviewFetchHookForTest,
 } from './refsOnMap';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -156,7 +161,7 @@ function setupInventoryDom(): void {
   `;
 }
 
-function mockOl(): void {
+function mockOl(): () => IOlFeature[] {
   const featureProperties = new Map<IOlFeature, Record<string, unknown>>();
 
   window.ol = {
@@ -236,6 +241,7 @@ function mockOl(): void {
       })) as unknown as new (options: Record<string, unknown>) => unknown,
     },
   };
+  return () => [...featureProperties.keys()];
 }
 
 function setInventoryCache(): void {
@@ -399,7 +405,10 @@ async function flushAsync(): Promise<void> {
 // и keepOne явно перезаписывают этот state через saveRefsOnMapSettings.
 beforeEach(() => {
   localStorage.setItem('svp_refsOnMap', JSON.stringify({ ownTeamMode: 'delete' }));
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
 });
+
+afterEach(resetDetectedVersionForTest);
 
 describe('refsOnMap enable/disable', () => {
   let view: ReturnType<typeof makeView>;
@@ -788,6 +797,7 @@ describe('refsOnMap viewer', () => {
 describe('refsOnMap lock protection', () => {
   let view: ReturnType<typeof makeView>;
   let map: ReturnType<typeof makeMap>;
+  let getKeyFeatures: ReturnType<typeof mockOl>;
   let originalConfirm: typeof window.confirm;
   let originalFetch: typeof window.fetch;
   let getLegacyMigrationBlockReasonSpy: jest.SpiedFunction<
@@ -828,7 +838,7 @@ describe('refsOnMap lock protection', () => {
     const regionsLayer = makeLayer('regions', makeSource());
     map = makeMap([pointsLayer, linesLayer, regionsLayer], view);
     mockGetOlMap.mockResolvedValue(map);
-    mockOl();
+    getKeyFeatures = mockOl();
     originalConfirm = window.confirm;
     originalFetch = window.fetch;
     // По умолчанию fetch отвечает пустым для /api/point - тесты этого блока
@@ -878,6 +888,143 @@ describe('refsOnMap lock protection', () => {
     ];
     localStorage.setItem('inventory-cache', JSON.stringify(items));
   }
+
+  const openKeys = {
+    t: 3,
+    a: 4,
+    c: [100.5, 13.7],
+    g: 'ref-1',
+    l: 'point-1',
+    ti: 'Open Point',
+    f: null,
+  };
+  const otherKeys = { ...openKeys, g: 'ref-2', l: 'point-2', ti: 'Other Point' };
+
+  async function openMapWithKeys(cache: string): Promise<IOlFeature[]> {
+    localStorage.setItem('inventory-cache', cache);
+    clickShowButton();
+    await flushAsync();
+    return getKeyFeatures();
+  }
+
+  function selectKeyFeature(feature: IOlFeature): HTMLButtonElement {
+    const forEachFeatureAtPixel = map.forEachFeatureAtPixel;
+    if (!forEachFeatureAtPixel) throw new Error('map hit test missing');
+    jest
+      .mocked(forEachFeatureAtPixel)
+      .mockImplementation((_pixel, callback) => callback(feature, null));
+    map._clickListeners[0]({ pixel: [0, 0] });
+    const trash = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-trash');
+    if (!trash) throw new Error('key deletion button missing');
+    return trash;
+  }
+
+  function mockRefDeletionRequests(): jest.MockedFunction<typeof window.fetch> {
+    const fetchRequests = jest.fn<ReturnType<typeof window.fetch>, Parameters<typeof window.fetch>>(
+      () => Promise.resolve(new Response(JSON.stringify({ count: { total: 100 } }))),
+    );
+    window.fetch = fetchRequests;
+    return fetchRequests;
+  }
+
+  test.each([null, '99.0.0'])(
+    'показывает ключи на карте, но блокирует удаление на неподтверждённой версии %s без тоста',
+    async (version) => {
+      setDetectedVersionForTest(version);
+      const cache = JSON.stringify([openKeys]);
+      const features = await openMapWithKeys(cache);
+      expect(features).toHaveLength(1);
+      const trash = selectKeyFeature(features[0]);
+      const confirmDeletion = jest.fn(() => true);
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+
+      trash.click();
+      await flushAsync();
+
+      expect(confirmDeletion).not.toHaveBeenCalled();
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(document.querySelector('.svp-toast')).toBeNull();
+      expect(localStorage.getItem('inventory-cache')).toBe(cache);
+
+      if (version === null) {
+        setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+        trash.click();
+        await flushAsync();
+        expect(fetchRequests).toHaveBeenCalledWith(
+          '/api/inventory',
+          expect.objectContaining({ method: 'DELETE' }),
+        );
+      }
+    },
+  );
+
+  test.each([4, 5, 'lock', { locked: true }])(
+    'неизвестный флаг %p блокирует удаление ключей с карты',
+    async (flag) => {
+      const cache = JSON.stringify([openKeys, { ...openKeys, g: 'ref-unknown', f: flag }]);
+      const features = await openMapWithKeys(cache);
+      if (typeof flag === 'number') {
+        const unknownReference = features.find((feature) => feature.getId() === 'ref-unknown');
+        expect(unknownReference).toBeDefined();
+        expect(unknownReference?.get?.('isLocked')).toBe(false);
+        expect(unknownReference?.get?.('isFavorited')).toBe(false);
+      }
+      const trash = selectKeyFeature(features[0]);
+      const confirmDeletion = jest.fn(() => true);
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+
+      trash.click();
+      await flushAsync();
+
+      expect(confirmDeletion).not.toHaveBeenCalled();
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(localStorage.getItem('inventory-cache')).toBe(cache);
+      expect(document.querySelector('.svp-toast')?.textContent).toMatch(
+        /key deletion is unavailable|удаление ключей недоступно/i,
+      );
+    },
+  );
+
+  test.each(['schema', 'version', 'missing selected keys', 'selected key moved to another point'])(
+    'просмотр на карте повторяет проверку %s после подтверждения',
+    async (change) => {
+      const initialCache = JSON.stringify([openKeys, otherKeys]);
+      const freshCache =
+        change === 'schema'
+          ? JSON.stringify([openKeys, { ...otherKeys, f: { locked: true } }])
+          : change === 'missing selected keys'
+            ? JSON.stringify([otherKeys])
+            : change === 'selected key moved to another point'
+              ? JSON.stringify([{ ...openKeys, l: 'other-point' }, otherKeys])
+              : initialCache;
+      const [openFeature] = await openMapWithKeys(initialCache);
+      const trash = selectKeyFeature(openFeature);
+      const confirmDeletion = jest.fn(() => {
+        localStorage.setItem('inventory-cache', freshCache);
+        if (change === 'version') setDetectedVersionForTest('99.0.0');
+        return true;
+      });
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+
+      trash.click();
+      await flushAsync();
+
+      expect(confirmDeletion).toHaveBeenCalledTimes(1);
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
+      const toast = document.querySelector('.svp-toast');
+      if (change === 'version') {
+        expect(toast).toBeNull();
+      } else {
+        expect(toast?.textContent).toMatch(
+          /key deletion is unavailable|удаление ключей недоступно/i,
+        );
+      }
+    },
+  );
 
   test('clicking trash with all-locked selection toasts and skips delete', async () => {
     setInventoryCacheWithLocks();

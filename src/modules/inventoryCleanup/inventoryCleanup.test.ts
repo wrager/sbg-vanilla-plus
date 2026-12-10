@@ -13,6 +13,13 @@ import { inventoryCleanup, uninstallDiscoverFetchHookForTest } from './inventory
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { registerModules } from '../../core/moduleRegistry';
 import {
+  installGameVersionCapture,
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
+import * as toast from '../../core/toast';
+import {
   loadFavorites,
   resetForTests as resetFavoritesStoreForTests,
   setLockMigrationDone,
@@ -846,6 +853,7 @@ describe('inventoryCleanup module', () => {
 
   beforeEach(() => {
     deleteTotalResponse = 100;
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
     originalFetch = window.fetch;
     fetchMock = jest.fn((input: RequestInfo | URL) => {
       const url =
@@ -869,6 +877,7 @@ describe('inventoryCleanup module', () => {
     jest.useRealTimers();
     jest.restoreAllMocks();
     registerModules([]);
+    resetDetectedVersionForTest();
     resetFavoritesStoreForTests();
     document.body.innerHTML = '';
     localStorage.clear();
@@ -1597,6 +1606,209 @@ describe('inventoryCleanup module', () => {
     expect(refSpan.textContent).toBe('КЛЮЧ 2/100');
     expect(refSpan.getAttribute('data-has')).toBe('1');
   });
+
+  const blockedKeysToast =
+    'Автоочистка пропустила ключи: не удалось проверить звёздочки и замочки.';
+
+  test.each([4, 'lock', { locked: true }])(
+    'неизвестный f=%p блокирует удаление ключей, а ядра очищаются и остальные записи сохраняются',
+    async (unknownFlag) => {
+      setupInventoryDom(2955);
+      jest.spyOn(console, 'log').mockImplementation();
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 2;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 0;
+      saveCleanupSettings(settings);
+      const preservedItems = [
+        { g: 'marked', t: 3, l: 'point', a: 2, f: unknownFlag },
+        { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+        { g: 'unrelated', t: 3, l: 'other-point', a: 4, f: 0 },
+        ...[5, 6, 7, 99].map((type) => ({ g: `special-${type}`, t: type, l: 1, a: 3 })),
+      ];
+      const core = { g: 'c5', t: 1, l: 5, a: 7 };
+      simulateInventoryCacheWrite([core, ...preservedItems]);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toEqual([
+        [
+          '/api/inventory',
+          expect.objectContaining({ method: 'DELETE', body: '{"selection":{"c5":5},"tab":1}' }),
+        ],
+      ]);
+      expect(localStorage.getItem('inventory-cache')).toBe(
+        JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
+      );
+      expect(showToast).toHaveBeenCalledWith(blockedKeysToast, { type: 'error' });
+    },
+  );
+
+  test('показывает тост при каждой очистке, пропустившей ключи', async () => {
+    setupInventoryDom(2955);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+    const settings = defaultCleanupSettings();
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const items = [
+      { g: 'marked', t: 3, l: 'point', a: 2, f: { locked: true } },
+      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+    ];
+    simulateInventoryCacheWrite(items);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
+    expect(showToast.mock.calls).toEqual([
+      [blockedKeysToast, { type: 'error' }],
+      [blockedKeysToast, { type: 'error' }],
+    ]);
+  });
+
+  test('изменение формата ключей во время удаления ядер сохраняет результат удаления ядер', async () => {
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const core = { g: 'c5', t: 1, l: 5, a: 7 };
+    const keys = [
+      { g: 'marked', t: 3, l: 'point', a: 2, f: 2 },
+      { g: 'unmarked', t: 3, l: 'other-point', a: 3, f: null },
+    ];
+    const changedKeys = [{ ...keys[0], f: 'lock' }, keys[1]];
+    simulateInventoryCacheWrite([core, ...keys]);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/inventory' && init?.body === '{"selection":{"c5":5},"tab":1}') {
+        simulateInventoryCacheWrite([core, ...changedKeys]);
+        return Promise.resolve(makeJsonResponse({ count: { total: 2950 } }));
+      }
+      return Promise.resolve(makeJsonResponse({ count: { total: 2947 } }));
+    });
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+    expect(localStorage.getItem('inventory-cache')).toBe(
+      JSON.stringify([{ ...core, a: 2 }, ...changedKeys]),
+    );
+    expect(invElement.textContent).toBe('2950');
+    expect(showToast.mock.calls).toEqual([[blockedKeysToast, { type: 'error' }]]);
+  });
+
+  test('новая версия в ответе удаления ядер отменяет оставшиеся запросы без тоста', async () => {
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    settings.limits.catalysers[5] = 0;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const core = { g: 'c5', t: 1, l: 5, a: 7 };
+    const preservedItems = [
+      { g: 'cat5', t: 2, l: 5, a: 7 },
+      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+    ];
+    simulateInventoryCacheWrite([core, ...preservedItems]);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/inventory' && init?.body === '{"selection":{"c5":5},"tab":1}') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: { total: 2950 } }), {
+            headers: { 'x-sbg-version': '99.0.0' },
+          }),
+        );
+      }
+      return Promise.resolve(makeJsonResponse({ loot: [] }));
+    });
+    installGameVersionCapture();
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+    expect(localStorage.getItem('inventory-cache')).toBe(
+      JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
+    );
+    expect(invElement.textContent).toBe('2950');
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test.each([null, '99.0.0'])('версия %p блокирует всю автоочистку без тоста', async (version) => {
+    setDetectedVersionForTest(version);
+    const { invElement } = setupInventoryDom(2955);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    settings.limits.catalysers[5] = 0;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const items = [
+      { g: 'c5', t: 1, l: 5, a: 7 },
+      { g: 'cat5', t: 2, l: 5, a: 7 },
+      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+    ];
+    simulateInventoryCacheWrite(items);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
+    expect(invElement.textContent).toBe('2955');
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { mode: 'off', limit: 0, withKeys: true },
+    { mode: 'slow', limit: 0, withKeys: true },
+    { mode: 'fast', limit: -1, withKeys: true },
+    { mode: 'fast', limit: 0, withKeys: false },
+  ] satisfies { mode: ICleanupLimits['referencesMode']; limit: number; withKeys: boolean }[])(
+    'проверка отметок не мешает очистке в $mode с лимитом $limit, с ключами: $withKeys',
+    async ({ mode, limit, withKeys }) => {
+      setupInventoryDom(2955);
+      jest.spyOn(console, 'log').mockImplementation();
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      settings.limits.referencesMode = mode;
+      settings.limits.referencesFastLimit = limit;
+      saveCleanupSettings(settings);
+      const keyItems = withKeys ? [{ g: 'marked', t: 3, l: 'point', a: 2, f: 'lock' }] : [];
+      simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }, ...keyItems]);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+      expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(keyItems));
+      expect(showToast).not.toHaveBeenCalledWith(blockedKeysToast, { type: 'error' });
+    },
+  );
 
   // Регрессия на гонку snapshot: bootstrap.initModules запускает init модулей
   // параллельно. inventoryCleanup.enable() уже работает, а favoritesMigration.init()

@@ -136,6 +136,26 @@ describe('buildCandidates', () => {
     expect(lockCandidates.toSend.map((i) => i.itemGuid)).toEqual(['s-null']);
     expect(lockCandidates.alreadyApplied).toBe(1);
   });
+
+  test.each<MigrationFlag>(['favorite', 'locked'])(
+    'неизвестные отметки не считаются применённым флагом %s и не отправляются на перенос',
+    (flag) => {
+      favoritedGuidsMock = new Set(['p-fav']);
+      setInventory([
+        { g: 'unknown-4', t: 3, l: 'p-fav', a: 2, f: 4 },
+        { g: 'unknown-5', t: 3, l: 'p-fav', a: 1, f: 5 },
+        { g: 'unknown-6', t: 3, l: 'p-fav', a: 3, f: 6 },
+        { g: 'unknown-7', t: 3, l: 'p-fav', a: 2, f: 7 },
+        { g: 'legacy', t: 3, l: 'p-fav', a: 1 },
+      ]);
+
+      const candidates = buildCandidates(flag);
+
+      expect(candidates.toSend).toEqual([{ itemGuid: 'legacy', pointGuid: 'p-fav' }]);
+      expect(candidates.alreadyApplied).toBe(0);
+      expect(candidates.withoutKeysGuids).toEqual([]);
+    },
+  );
 });
 
 function items(...guids: string[]): IMigrationItem[] {
@@ -358,6 +378,18 @@ describe('runMigration — onPhaseChange', () => {
 });
 
 describe('inferAndPersistLockMigrationDone', () => {
+  test('неизвестная отметка не даёт подтвердить перенос даже при известном замке у той же точки', () => {
+    favoritedGuidsMock = new Set(['p1']);
+    setInventory([
+      { g: 'locked', t: 3, l: 'p1', a: 5, f: 2 },
+      { g: 'unknown', t: 3, l: 'p1', a: 3, f: 6 },
+    ]);
+
+    inferAndPersistLockMigrationDone();
+
+    expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
+  });
+
   test('legacy-список пуст: флаг не выставляется', () => {
     favoritedGuidsMock = new Set<string>();
     setInventory([]);

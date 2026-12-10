@@ -1,4 +1,5 @@
 import {
+  isSbgVersionSupportedForInventoryDeletion,
   resetDetectedVersionForTest,
   SBG_COMPATIBLE_VERSIONS,
   setDetectedVersionForTest,
@@ -10,6 +11,9 @@ import { isDisabled } from './killswitch';
 // Раньше здесь стояла конкретная «будущая» версия, и тесты падали в тот момент,
 // когда скрипт переводили на неё.
 const UNSUPPORTED_VERSION = '999.0.0';
+
+const RUSSIAN_STARTUP_WARNING =
+  'SBG Vanilla+ ещё не адаптирован к новой версии SBG. Удаление ключей и автоочистка выключены. ОК — включить остальной функционал. Отмена — продолжить без него.';
 
 describe('ensureSbgVersionSupported', () => {
   let confirmSpy: jest.SpyInstance;
@@ -37,12 +41,6 @@ describe('ensureSbgVersionSupported', () => {
     expect(SBG_COMPATIBLE_VERSIONS).not.toContain(UNSUPPORTED_VERSION);
   });
 
-  test('версия не определена — считаем совместимой, confirm не показываем', () => {
-    setDetectedVersionForTest(null);
-    expect(ensureSbgVersionSupported()).toBe(true);
-    expect(confirmSpy).not.toHaveBeenCalled();
-  });
-
   test('каждая версия из SBG_COMPATIBLE_VERSIONS считается поддерживаемой', () => {
     for (const v of SBG_COMPATIBLE_VERSIONS) {
       setDetectedVersionForTest(v);
@@ -65,44 +63,25 @@ describe('ensureSbgVersionSupported', () => {
     },
   );
 
-  test('несовместимая версия + OK → запускаем скрипт', () => {
-    setDetectedVersionForTest(UNSUPPORTED_VERSION);
-    confirmSpy.mockReturnValue(true);
-    expect(ensureSbgVersionSupported()).toBe(true);
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-  });
+  test.each([
+    { version: null, confirmed: true },
+    { version: null, confirmed: false },
+    { version: UNSUPPORTED_VERSION, confirmed: true },
+    { version: UNSUPPORTED_VERSION, confirmed: false },
+  ])(
+    'при версии $version и подтверждении $confirmed решение относится только к запуску SVP',
+    ({ version, confirmed }) => {
+      localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+      setDetectedVersionForTest(version);
+      confirmSpy.mockReturnValue(confirmed);
 
-  test('несовместимая версия + Cancel → возвращаем false, kill switch НЕ ставится', () => {
-    setDetectedVersionForTest(UNSUPPORTED_VERSION);
-    confirmSpy.mockReturnValue(false);
-    expect(ensureSbgVersionSupported()).toBe(false);
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    // Выбор не должен персиститься: после reload пользователь снова увидит
-    // вопрос. Иначе один клик на «Отмена» похоронил бы скрипт до очистки
-    // sessionStorage.
-    expect(isDisabled()).toBe(false);
-  });
-
-  test('confirm-сообщение называет обнаруженную и поддерживаемые версии', () => {
-    setDetectedVersionForTest(UNSUPPORTED_VERSION);
-    confirmSpy.mockReturnValue(true);
-    ensureSbgVersionSupported();
-    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining(UNSUPPORTED_VERSION));
-    for (const v of SBG_COMPATIBLE_VERSIONS) {
-      expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining(v));
-    }
-  });
-
-  // Диалог показывается до запуска модулей, но локализация от версии игры не
-  // зависит: иначе игрок с английской игрой получал бы русский текст поверх неё.
-  test('confirm-сообщение по-русски при языке игры ru', () => {
-    localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
-    setDetectedVersionForTest(UNSUPPORTED_VERSION);
-
-    ensureSbgVersionSupported();
-
-    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('не тестировался'));
-  });
+      expect(ensureSbgVersionSupported()).toBe(confirmed);
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy).toHaveBeenCalledWith(RUSSIAN_STARTUP_WARNING);
+      expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
+      expect(isDisabled()).toBe(false);
+    },
+  );
 
   // Язык браузера подменён на русский, чтобы английский в сообщении означал
   // именно настройку игры: с языком браузера из jestPolyfills (en-US) тест был
@@ -115,7 +94,9 @@ describe('ensureSbgVersionSupported', () => {
 
     ensureSbgVersionSupported();
 
-    expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('has not been tested'));
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Key deletion and automatic cleanup are disabled'),
+    );
   });
 
   test('выбор не запоминается — confirm показывается при каждом вызове', () => {

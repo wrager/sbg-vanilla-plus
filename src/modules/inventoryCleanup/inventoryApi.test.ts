@@ -1,5 +1,6 @@
 import type { IDeletionEntry } from './cleanupCalculator';
 import { deleteInventoryItems, updateInventoryCache, updatePointRefCount } from './inventoryApi';
+import { SBG_COMPATIBLE_VERSIONS, setDetectedVersionForTest } from '../../core/gameVersion';
 
 const AUTH_TOKEN = 'test-token-123';
 
@@ -7,6 +8,7 @@ let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
   localStorage.clear();
   localStorage.setItem('auth', AUTH_TOKEN);
   mockFetch = jest.fn();
@@ -33,6 +35,87 @@ function mockFetchError(error: string): void {
 }
 
 describe('deleteInventoryItems', () => {
+  test.each([null, '99.0.0'])('не отправляет запросы для версии %p', async (version) => {
+    setDetectedVersionForTest(version);
+    const cache = JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 5, f: null }]);
+    localStorage.setItem('inventory-cache', cache);
+    mockFetchSuccess(90);
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toThrow();
+    await expect(
+      deleteInventoryItems([{ guid: 'core', type: 1, level: 1, amount: 1 }]),
+    ).rejects.toThrow();
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(localStorage.getItem('inventory-cache')).toBe(cache);
+  });
+
+  test.each([4, 'lock', { locked: true }])(
+    'блокирует удаление открытого ключа при незнакомой отметке %p',
+    async (flag) => {
+      const cache = JSON.stringify([
+        { g: 'key', t: 3, l: 'point-a', a: 5, f: null },
+        { g: 'changed', t: 3, l: 'point-a', a: 2, f: flag },
+      ]);
+      localStorage.setItem('inventory-cache', cache);
+      mockFetchSuccess(90);
+
+      await expect(
+        deleteInventoryItems([
+          { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+        ]),
+      ).rejects.toThrow();
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(localStorage.getItem('inventory-cache')).toBe(cache);
+    },
+  );
+
+  test.each(['protected', 'missing', 'open'])(
+    'блокирует неверную привязку GUID %s к точке',
+    async (guid) => {
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'protected', t: 3, l: 'point-a', a: 5, f: 1 },
+          { g: 'open', t: 3, l: 'point-b', a: 5, f: 0 },
+        ]),
+      );
+      mockFetchSuccess(90);
+
+      await expect(
+        deleteInventoryItems([{ guid, type: 3, level: null, amount: 5, pointGuid: 'point-c' }]),
+      ).rejects.toThrow();
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test('проверяет отметки повторно перед запросом ключей после успешного запроса ядер', async () => {
+    const reference = { g: 'key', t: 3, l: 'point-a', a: 5, f: null };
+    localStorage.setItem('inventory-cache', JSON.stringify([reference]));
+    mockFetchSuccess(90);
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([reference, { ...reference, g: 'changed', f: 'lock' }]),
+        );
+        return Promise.resolve({ count: { total: 90 } });
+      },
+    });
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   test('sends DELETE request with correct headers and body', async () => {
     mockFetchSuccess(95);
 
@@ -426,6 +509,24 @@ describe('deleteInventoryItems', () => {
 });
 
 describe('updateInventoryCache', () => {
+  test('не меняет неизвестные типы, даже когда GUID совпадает с удалённым ядром', () => {
+    const unknownItems = [5, 6, 7, 99].map((t) => ({
+      g: 'same-guid',
+      t,
+      l: 1,
+      a: 1,
+      extra: { example: true },
+    }));
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'same-guid', t: 1, l: 1, a: 1 }, ...unknownItems]),
+    );
+
+    updateInventoryCache([{ guid: 'same-guid', type: 1, level: 1, amount: 1 }]);
+
+    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(unknownItems));
+  });
+
   function setCache(items: { g: string; t: number; l: number | string; a: number }[]): void {
     localStorage.setItem('inventory-cache', JSON.stringify(items));
   }

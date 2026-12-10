@@ -1,5 +1,10 @@
 import { INVENTORY_CACHE_KEY } from './inventoryCache';
-import { isInventoryReference, MARK_FLAG_BITS, type MarkFlag } from './inventoryTypes';
+import {
+  isInventoryReference,
+  isKnownReferenceProtectionFlag,
+  MARK_FLAG_BITS,
+  type MarkFlag,
+} from './inventoryTypes';
 
 /**
  * Нативный API SBG 0.6.1 для пометки стопки ключей флагом favorite/locked
@@ -71,6 +76,8 @@ function applyFlagToCache(stackGuid: string, flag: MarkFlag, on: boolean): void 
   for (const item of parsed) {
     if (!isInventoryReference(item)) continue;
     if (item.g !== stackGuid) continue;
+    // Побитовая операция может обрезать неизвестный флаг до известного значения.
+    if (item.f !== undefined && !isKnownReferenceProtectionFlag(item.f)) return;
     const current = item.f ?? 0;
     const next = on ? current | bit : current & ~bit;
     if (next !== current) {

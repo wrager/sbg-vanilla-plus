@@ -124,6 +124,17 @@ describe('postMark', () => {
 });
 
 describe('postMark — обновление inventory-cache', () => {
+  test('не преобразует незнакомую отметку в известную при обновлении кэша', async () => {
+    const cache = JSON.stringify([{ g: 'key', t: 3, l: 'point', a: 1, f: 2 ** 32 }]);
+    localStorage.setItem('inventory-cache', cache);
+    ok(true);
+
+    await postMark('key', 'favorite');
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('inventory-cache')).toBe(cache);
+  });
+
   test('успешный locked: бит 0b10 устанавливается в кэше', async () => {
     setInventory([{ g: 's1', t: 3, l: 'p1', a: 5, f: 0 }]);
     ok(true);
