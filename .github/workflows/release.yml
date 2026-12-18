@@ -34,7 +34,7 @@ jobs:
         run: node scripts/releaseNotes.mjs release-source
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -86,7 +86,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
       - name: Publish GitHub Release after uploading assets
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.release-please.outputs.tag_name }}
           target_commitish: ${{ needs.release-please.outputs.sha }}
