@@ -682,6 +682,48 @@ describe('updateInventoryCache', () => {
     const cache = getCache();
     expect(cache).toEqual([{ g: 'c1', t: 1, l: 5, a: 3 }]);
   });
+
+  test('clamps rolled-back previous groups via appliedMaxRemainingByGuid without raising spent items', () => {
+    const appliedMaxRemainingByGuid = new Map<string, number>();
+    setCache([
+      { g: 'c-partial', t: 1, l: 5, a: 15 },
+      { g: 'c-spent', t: 1, l: 3, a: 12 },
+      { g: 'c-zero', t: 1, l: 1, a: 4 },
+      { g: 'k1', t: 2, l: 4, a: 10 },
+    ]);
+
+    updateInventoryCache(
+      [
+        { guid: 'c-partial', type: 1, level: 5, amount: 5 },
+        { guid: 'c-spent', type: 1, level: 3, amount: 2 },
+        { guid: 'c-zero', type: 1, level: 1, amount: 4 },
+        { guid: 'c-missing', type: 1, level: 2, amount: 3 },
+      ],
+      appliedMaxRemainingByGuid,
+    );
+
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'c-partial', t: 1, l: 5, a: 15 },
+        { g: 'c-spent', t: 1, l: 3, a: 7 },
+        { g: 'c-zero', t: 1, l: 1, a: 4 },
+        { g: 'c-missing', t: 1, l: 2, a: 3 },
+        { g: 'k1', t: 2, l: 4, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+      ]),
+    );
+
+    updateInventoryCache([{ guid: 'k1', type: 2, level: 4, amount: 6 }], appliedMaxRemainingByGuid);
+
+    const parsed: unknown = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]');
+    expect(parsed).toEqual([
+      { g: 'c-partial', t: 1, l: 5, a: 10 },
+      { g: 'c-spent', t: 1, l: 3, a: 7 },
+      { g: 'k1', t: 2, l: 4, a: 4 },
+      { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+    ]);
+  });
 });
 
 describe('updatePointRefCount', () => {

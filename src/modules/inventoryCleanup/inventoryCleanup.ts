@@ -29,6 +29,7 @@ const DISCOVER_PENDING_TIMEOUT_MS = 1000;
 const DEBUG_INV_KEY = 'svp_debug_inv';
 
 let cleanupInProgress = false;
+let activeCleanupMaxRemainingByGuid: Map<string, number> | null = null;
 let discoverPending = false;
 let discoverToken = 0;
 let discoverPendingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -123,6 +124,9 @@ async function runCleanupImpl(): Promise<void> {
     deletions,
   );
 
+  const appliedMaxRemainingByGuid = new Map<string, number>();
+  activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
+
   try {
     // Финальный guard: deleteInventoryItems перечитает свежий inventory-cache
     // и проверит, что все удаляемые ключи всё ещё не относятся к заблокированным
@@ -133,7 +137,7 @@ async function runCleanupImpl(): Promise<void> {
      */
     await deleteInventoryItems(deletions, {
       onGroupDeleted: (deletedGroup, total) => {
-        updateInventoryCache(deletedGroup);
+        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         if (total >= 0) {
           updateDomInventoryCount(total);
         }
@@ -153,6 +157,8 @@ async function runCleanupImpl(): Promise<void> {
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
     showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+  } finally {
+    activeCleanupMaxRemainingByGuid = null;
   }
 }
 
@@ -294,6 +300,7 @@ export function uninstallDiscoverFetchHookForTest(): void {
   discoverFetchInstalled = false;
   discoverHookEnabled = false;
   discoverHookFailureReported = false;
+  activeCleanupMaxRemainingByGuid = null;
   discoverToken++;
   cancelDiscoverPending();
 }
@@ -313,6 +320,8 @@ function installSetItemInterceptor(): void {
     nativeSetItem.call(localStorage, key, value);
     // Собственная запись updateInventoryCache не должна гасить ожидание записи игры.
     if (key === INVENTORY_CACHE_KEY && discoverPending && !isInternalInventoryCacheWrite()) {
+      // Новый лут от параллельного discover может законно увеличить item.a выше прошлого остатка.
+      activeCleanupMaxRemainingByGuid?.clear();
       cancelDiscoverPending();
       /*
        * Запускаем очистку в следующей микротаске, чтобы игра завершила

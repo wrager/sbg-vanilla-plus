@@ -2112,6 +2112,81 @@ describe('inventoryCleanup module', () => {
       ]);
       expect(invElement.textContent).toBe('2901');
     });
+
+    test('перезапись inventory-cache старым снимком игры между DELETE-группами не откатывает прогресс прошлых групп', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2941 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2936 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.cores[1] = 0;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      const preCleanupSnapshot = [
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'c1', t: 1, l: 1, a: 4 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ];
+      localStorage.setItem('inventory-cache', JSON.stringify(preCleanupSnapshot));
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ]);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'c1', t: 1, l: 1, a: 4 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+      ]);
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2936 } }));
+      await flushPromises();
+
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+      ]);
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+    });
   });
 });
 

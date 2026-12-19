@@ -205,7 +205,10 @@ export function updatePointRefCount(): void {
   refElement.setAttribute('data-has', count > 0 ? '1' : '0');
 }
 
-export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void {
+export function updateInventoryCache(
+  deletions: readonly IDeletionEntry[],
+  appliedMaxRemainingByGuid?: Map<string, number>,
+): void {
   const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
   if (!raw) {
     console.warn('[SVP inventoryCleanup] inventory-cache отсутствует, пропуск обновления');
@@ -229,6 +232,7 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
   for (const entry of deletions) {
     deletedByGuid.set(entry.guid, (deletedByGuid.get(entry.guid) ?? 0) + entry.amount);
   }
+  const seenDeletedGuids = new Set<string>();
 
   /*
    * Не фильтруем кэш через isInventoryItem: игра добавляет новые типы предметов
@@ -242,13 +246,38 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
       continue;
     }
     const deletedAmount = deletedByGuid.get(item.g);
-    if (deletedAmount === undefined) {
-      remaining.push(item);
+    if (deletedAmount !== undefined) {
+      seenDeletedGuids.add(item.g);
+      const nextAmount = item.a - deletedAmount;
+      appliedMaxRemainingByGuid?.set(item.g, Math.max(0, nextAmount));
+      if (nextAmount > 0) {
+        remaining.push({ ...item, a: nextAmount });
+      }
       continue;
     }
-    const nextAmount = item.a - deletedAmount;
-    if (nextAmount > 0) {
-      remaining.push({ ...item, a: nextAmount });
+    /*
+     * Параллельные запросы игры (POST /api/marks, POST /api/attack2) переписывают
+     * кэш снимком, прочитанным до await: зажимаем уже удалённые в этом прогоне
+     * guid сверху их остатком без повторного вычитания.
+     */
+    const maxRemaining = appliedMaxRemainingByGuid?.get(item.g);
+    if (maxRemaining !== undefined) {
+      if (maxRemaining <= 0) {
+        continue;
+      }
+      if (item.a > maxRemaining) {
+        remaining.push({ ...item, a: maxRemaining });
+        continue;
+      }
+    }
+    remaining.push(item);
+  }
+
+  if (appliedMaxRemainingByGuid) {
+    for (const guid of deletedByGuid.keys()) {
+      if (!seenDeletedGuids.has(guid)) {
+        appliedMaxRemainingByGuid.set(guid, 0);
+      }
     }
   }
 
