@@ -1,0 +1,399 @@
+/*
+ * Нельзя отправлять отсюда сетевые запросы за заголовком x-sbg-version или
+ * вызывать игровые обработчики, чтобы не нарушать запрет автоматизации игры.
+ * Скрипт не читает localStorage['auth'] и не выводит координаты, названия точек
+ * и GUID, чтобы отчёт из DevTools можно было безопасно вставлять в чат и PR.
+ */
+(() => {
+  'use strict';
+
+  const ITEM_TYPE_CORE = 1;
+  const ITEM_TYPE_CATALYSER = 2;
+  const ITEM_TYPE_REFERENCE = 3;
+  const ITEM_TYPE_BROOM = 4;
+  const KNOWN_REFERENCE_FLAGS = new Set([0, 1, 2, 3]);
+  const SAFE_SETTINGS_PREVIEW_KEYS = ['lang', 'theme', 'base', 'usegrb'];
+
+  function isRecord(value) {
+    return typeof value === 'object' && value !== null;
+  }
+
+  function describeValueType(value) {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (Array.isArray(value)) {
+      const elementTypes = [...new Set(value.map((entry) => describePrimitiveOrKind(entry)))];
+      return `array[${value.length}]<${elementTypes.join('|') || 'empty'}>`;
+    }
+    return describePrimitiveOrKind(value);
+  }
+
+  function describePrimitiveOrKind(value) {
+    if (value === null) return 'null';
+    if (Array.isArray(value)) return 'array';
+    if (typeof value === 'number') {
+      if (Number.isInteger(value)) return 'int';
+      if (Number.isFinite(value)) return 'float';
+      return 'non-finite-number';
+    }
+    return typeof value;
+  }
+
+  function incrementCounter(counter, key) {
+    counter[key] = (counter[key] ?? 0) + 1;
+  }
+
+  function isInventoryCore(value) {
+    return (
+      isRecord(value) &&
+      typeof value.g === 'string' &&
+      value.t === ITEM_TYPE_CORE &&
+      typeof value.l === 'number' &&
+      typeof value.a === 'number'
+    );
+  }
+
+  function isInventoryCatalyser(value) {
+    return (
+      isRecord(value) &&
+      typeof value.g === 'string' &&
+      value.t === ITEM_TYPE_CATALYSER &&
+      typeof value.l === 'number' &&
+      typeof value.a === 'number'
+    );
+  }
+
+  function isInventoryReference(value) {
+    if (
+      !isRecord(value) ||
+      typeof value.g !== 'string' ||
+      value.t !== ITEM_TYPE_REFERENCE ||
+      typeof value.l !== 'string' ||
+      typeof value.a !== 'number'
+    ) {
+      return false;
+    }
+    if (value.f !== undefined && value.f !== null && !Number.isInteger(value.f)) {
+      return false;
+    }
+    return true;
+  }
+
+  function isInventoryReferenceFull(value) {
+    if (!isInventoryReference(value)) return false;
+    return (
+      Array.isArray(value.c) &&
+      value.c.length === 2 &&
+      typeof value.c[0] === 'number' &&
+      typeof value.c[1] === 'number' &&
+      typeof value.ti === 'string'
+    );
+  }
+
+  function isInventoryBroom(value) {
+    return (
+      isRecord(value) &&
+      typeof value.g === 'string' &&
+      value.t === ITEM_TYPE_BROOM &&
+      typeof value.l === 'number' &&
+      typeof value.a === 'number'
+    );
+  }
+
+  function isInventoryItem(value) {
+    return (
+      isInventoryCore(value) ||
+      isInventoryCatalyser(value) ||
+      isInventoryReference(value) ||
+      isInventoryBroom(value)
+    );
+  }
+
+  function describeReferenceFlag(flagValue) {
+    if (flagValue === undefined) return 'undefined';
+    if (flagValue === null) return 'null';
+    if (Number.isInteger(flagValue)) {
+      return flagValue >= 0 && flagValue <= 255 ? `int:${flagValue}` : 'int:out-of-range';
+    }
+    return `type:${describeValueType(flagValue)}`;
+  }
+
+  function readStorageRaw(key) {
+    try {
+      return { ok: true, raw: localStorage.getItem(key) };
+    } catch (error) {
+      return {
+        ok: false,
+        raw: null,
+        error: error instanceof Error ? error.name : 'storage-error',
+      };
+    }
+  }
+
+  function auditInventoryCache() {
+    const readResult = readStorageRaw('inventory-cache');
+    if (!readResult.ok) return { status: 'storage-error', error: readResult.error };
+    if (readResult.raw === null) return { status: 'missing', totalEntries: 0 };
+
+    let parsed;
+    try {
+      parsed = JSON.parse(readResult.raw);
+    } catch {
+      return { status: 'invalid-json' };
+    }
+
+    if (!Array.isArray(parsed)) {
+      return { status: 'not-array', actualType: describeValueType(parsed) };
+    }
+
+    const byType = {};
+    const unmatchedByType = {};
+    const flagDistribution = {};
+    let matchedInventoryItem = 0;
+    let rawCores = 0;
+    let validCores = 0;
+    let rawCatalysers = 0;
+    let validCatalysers = 0;
+    let rawBrooms = 0;
+    let validBrooms = 0;
+    let rawReferences = 0;
+    let validReferencesBasic = 0;
+    let validReferencesFull = 0;
+    let strictWhitelistAllRefsOk = true;
+
+    for (const entry of parsed) {
+      const typeKey =
+        isRecord(entry) && !Array.isArray(entry)
+          ? entry.t === undefined
+            ? 'missing-t'
+            : `t:${describePrimitiveOrKind(entry.t)}:${typeof entry.t === 'number' ? entry.t : ''}`
+          : `non-record:${describeValueType(entry)}`;
+
+      if (!byType[typeKey]) {
+        byType[typeKey] = { count: 0, fieldTypes: {} };
+      }
+      byType[typeKey].count += 1;
+
+      if (isRecord(entry) && !Array.isArray(entry)) {
+        for (const [field, fieldValue] of Object.entries(entry)) {
+          if (!byType[typeKey].fieldTypes[field]) {
+            byType[typeKey].fieldTypes[field] = {};
+          }
+          incrementCounter(byType[typeKey].fieldTypes[field], describeValueType(fieldValue));
+        }
+      }
+
+      if (isInventoryItem(entry)) {
+        matchedInventoryItem += 1;
+      } else {
+        incrementCounter(unmatchedByType, typeKey);
+      }
+
+      if (isRecord(entry) && entry.t === ITEM_TYPE_CORE) {
+        rawCores += 1;
+        if (isInventoryCore(entry)) validCores += 1;
+      } else if (isRecord(entry) && entry.t === ITEM_TYPE_CATALYSER) {
+        rawCatalysers += 1;
+        if (isInventoryCatalyser(entry)) validCatalysers += 1;
+      } else if (isRecord(entry) && entry.t === ITEM_TYPE_BROOM) {
+        rawBrooms += 1;
+        if (isInventoryBroom(entry)) validBrooms += 1;
+      } else if (isRecord(entry) && entry.t === ITEM_TYPE_REFERENCE) {
+        rawReferences += 1;
+        incrementCounter(flagDistribution, describeReferenceFlag(entry.f));
+        const basicValid = isInventoryReference(entry);
+        if (basicValid) validReferencesBasic += 1;
+        if (isInventoryReferenceFull(entry)) validReferencesFull += 1;
+        const flagWhitelisted = entry.f === null || KNOWN_REFERENCE_FLAGS.has(entry.f);
+        if (!basicValid || !flagWhitelisted) {
+          strictWhitelistAllRefsOk = false;
+        }
+      }
+    }
+
+    const validRefEntries = parsed.filter(isInventoryReference);
+    const protectionSupportCurrent =
+      validRefEntries.length > 0 && validRefEntries.every((item) => item.f !== undefined);
+    const protectionSupportStrictRawWhitelist = rawReferences > 0 && strictWhitelistAllRefsOk;
+
+    return {
+      status: 'ok',
+      totalEntries: parsed.length,
+      byType,
+      svpParsers: {
+        matchedInventoryItem,
+        unmatchedEntries: parsed.length - matchedInventoryItem,
+        unmatchedByType,
+        cores: {
+          rawCount: rawCores,
+          validCount: validCores,
+          rejectedCount: rawCores - validCores,
+        },
+        catalysers: {
+          rawCount: rawCatalysers,
+          validCount: validCatalysers,
+          rejectedCount: rawCatalysers - validCatalysers,
+        },
+        brooms: {
+          rawCount: rawBrooms,
+          validCount: validBrooms,
+          rejectedCount: rawBrooms - validBrooms,
+        },
+        references: {
+          rawCount: rawReferences,
+          validBasicCount: validReferencesBasic,
+          validFullCount: validReferencesFull,
+          rejectedBasicCount: rawReferences - validReferencesBasic,
+          rejectedFullCount: rawReferences - validReferencesFull,
+          flagDistribution,
+          protectionSupportCurrent,
+          protectionSupportStrictRawWhitelist,
+        },
+      },
+    };
+  }
+
+  function auditJsonObjectKey(storageKey, safePreviewKeys) {
+    const readResult = readStorageRaw(storageKey);
+    if (!readResult.ok) return { status: 'storage-error', error: readResult.error };
+    if (readResult.raw === null) return { status: 'missing' };
+
+    let parsed;
+    try {
+      parsed = JSON.parse(readResult.raw);
+    } catch {
+      return { status: 'invalid-json' };
+    }
+
+    if (!isRecord(parsed) || Array.isArray(parsed)) {
+      return { status: 'not-object', actualType: describeValueType(parsed) };
+    }
+
+    const fieldTypes = {};
+    for (const [field, fieldValue] of Object.entries(parsed)) {
+      fieldTypes[field] = describeValueType(fieldValue);
+    }
+
+    const result = { status: 'ok', fieldTypes };
+    if (safePreviewKeys && safePreviewKeys.length > 0) {
+      const safePreview = {};
+      for (const key of safePreviewKeys) {
+        if (!(key in parsed)) continue;
+        const value = parsed[key];
+        if (typeof value === 'boolean' || typeof value === 'number') {
+          safePreview[key] = value;
+        } else if (typeof value === 'string' && value.length <= 32) {
+          safePreview[key] = value;
+        }
+      }
+      result.safePreview = safePreview;
+    }
+
+    return result;
+  }
+
+  function extractAssetBasename(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
+    try {
+      const parsedUrl = new URL(rawUrl, location.href);
+      const segments = parsedUrl.pathname.split('/').filter(Boolean);
+      return segments.length > 0 ? segments[segments.length - 1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function auditVersionAndAssets() {
+    const loadingElement = document.querySelector('.loading-screen__version');
+    const loadingScreenText = loadingElement
+      ? (loadingElement.textContent ?? '').trim().slice(0, 80)
+      : null;
+    const stockMatch = loadingScreenText ? loadingScreenText.match(/Stock\/([\w.-]+)/) : null;
+
+    const scriptBasenames = [...document.querySelectorAll('script[src]')]
+      .map((element) => extractAssetBasename(element.getAttribute('src')))
+      .filter(Boolean);
+    const styleBasenames = [...document.querySelectorAll('link[rel="stylesheet"][href]')]
+      .map((element) => extractAssetBasename(element.getAttribute('href')))
+      .filter(Boolean);
+
+    const resourceBasenames =
+      typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+        ? performance
+            .getEntriesByType('resource')
+            .map((entry) => extractAssetBasename(entry.name))
+            .filter(
+              (name) =>
+                name !== null &&
+                (/^(?:script|intel|style|ol)@/.test(name) ||
+                  /^(?:toastify|i18next)\./.test(name) ||
+                  /\.json$/.test(name)),
+            )
+        : [];
+
+    return {
+      loadingScreenText,
+      versionFromLoadingScreen: stockMatch ? stockMatch[1] : null,
+      domScripts: [...new Set(scriptBasenames)],
+      domStyles: [...new Set(styleBasenames)],
+      observedGameResources: [...new Set(resourceBasenames)],
+      xSbgVersionHeaderCheck:
+        'Verify x-sbg-version passively in DevTools Network on an already completed /api/self response',
+    };
+  }
+
+  function auditGlobalsAndDom() {
+    const followRead = readStorageRaw('follow');
+    const baseLayerElement = document.querySelector('.ol-layer__base');
+
+    return {
+      globals: {
+        olMapConstructor: typeof window.ol?.Map,
+        olMapGetView: typeof window.ol?.Map?.prototype?.getView,
+        toastifyShowToast: typeof window.Toastify?.prototype?.showToast,
+        i18nextT: typeof window.i18next?.t,
+        jqueryLocalize: typeof window.$?.fn?.localize,
+        hammerEmit: typeof window.Hammer?.Manager?.prototype?.emit,
+        windowShowInfo: typeof window.showInfo,
+      },
+      storageFollow: followRead.ok
+        ? {
+            present: followRead.raw !== null,
+            length: followRead.raw ? followRead.raw.length : 0,
+          }
+        : { status: 'storage-error', error: followRead.error },
+      themeAndBaseAttributes: {
+        htmlDataTheme: document.documentElement.getAttribute('data-theme'),
+        baseLayerDataCode: baseLayerElement ? baseLayerElement.getAttribute('data-code') : null,
+      },
+      domAnchors: {
+        olViewport: document.querySelector('.ol-viewport') !== null,
+        olLayerBase: baseLayerElement !== null,
+        infoPopup: document.querySelector('.info') !== null,
+        infoButtons: document.querySelector('.i-buttons') !== null,
+        infoStatTools: document.querySelector('.i-stat__tools') !== null,
+        infoRefCounter: document.getElementById('i-ref') !== null,
+        selfInventoryCounter: document.getElementById('self-info__inv') !== null,
+        opsButton: document.getElementById('ops') !== null,
+        attackMenu: document.getElementById('attack-menu') !== null,
+        notifsMenu: document.getElementById('notifs-menu') !== null,
+        topLeftContainer: document.querySelector('.topleft-container') !== null,
+        settingsContent: document.querySelector('.settings-content') !== null,
+        inventoryRoot: document.querySelector('.inventory') !== null,
+        loadingScreenVersion: document.querySelector('.loading-screen__version') !== null,
+      },
+    };
+  }
+
+  const report = {
+    auditSchemaVersion: 1,
+    versionAndAssets: auditVersionAndAssets(),
+    inventoryCache: auditInventoryCache(),
+    settings: auditJsonObjectKey('settings', SAFE_SETTINGS_PREVIEW_KEYS),
+    mapConfig: auditJsonObjectKey('map-config', []),
+    runtime: auditGlobalsAndDom(),
+  };
+
+  console.log('[SVP liveGameAudit]', JSON.stringify(report, null, 2));
+  return report;
+})();
