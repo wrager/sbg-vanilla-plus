@@ -58,21 +58,16 @@ function extractDiscoverGuidFromInit(init: RequestInit | undefined): string | nu
 
 function extractUrl(input: RequestInfo | URL): string | null {
   if (typeof input === 'string') return input;
-  if (input instanceof URL) return input.toString();
-  // Страховка для неполных моков Request без поля url.
-  return typeof input.url === 'string' ? input.url : null;
+  if (input instanceof URL) return input.href;
+  return isRecord(input) && typeof input.url === 'string' ? input.url : null;
 }
 
 /**
  * Возвращает HTTP-метод в верхнем регистре: игра отправляет запросы строчным
  * `'post'` в apiSend (refs/game/script.js:4438).
  */
-function extractMethod(input: RequestInfo | URL, init: RequestInit | undefined): string {
-  if (typeof init?.method === 'string') return init.method.toUpperCase();
-  if (typeof input !== 'string' && !(input instanceof URL) && typeof input.method === 'string') {
-    return input.method.toUpperCase();
-  }
-  return 'GET';
+function extractMethod(init: RequestInit | undefined): string {
+  return typeof init?.method === 'string' ? init.method.toUpperCase() : 'GET';
 }
 
 function scheduleRefsSync(targetGuid: string, generation: number): void {
@@ -137,25 +132,21 @@ export function installDiscoverFetchHook(): void {
     ...args: Parameters<typeof window.fetch>
   ): Promise<Response> {
     const responsePromise = originalFetch.apply(this, args);
-    try {
-      if (!discoverHookEnabled) return responsePromise;
-      const url = extractUrl(args[0]);
-      if (!url || !DISCOVER_URL_PATTERN.test(url)) return responsePromise;
-      if (extractMethod(args[0], args[1]) !== 'POST') return responsePromise;
-      const targetGuid = extractDiscoverGuidFromInit(args[1]);
-      if (!targetGuid) return responsePromise;
-      const generation = hookGeneration;
-      void responsePromise.then(
-        (response) => {
-          void handleDiscoverResponse(response, targetGuid, generation).catch(reportSyncFailure);
-        },
-        () => {
-          // Сетевой сбой уже передан игре через отклонение responsePromise.
-        },
-      );
-    } catch (error) {
-      reportSyncFailure(error);
-    }
+    if (!discoverHookEnabled) return responsePromise;
+    const url = extractUrl(args[0]);
+    if (!url || !DISCOVER_URL_PATTERN.test(url)) return responsePromise;
+    if (extractMethod(args[1]) !== 'POST') return responsePromise;
+    const targetGuid = extractDiscoverGuidFromInit(args[1]);
+    if (!targetGuid) return responsePromise;
+    const generation = hookGeneration;
+    void responsePromise.then(
+      (response) => {
+        void handleDiscoverResponse(response, targetGuid, generation).catch(reportSyncFailure);
+      },
+      () => {
+        // Сетевой сбой уже передан игре через отклонение responsePromise.
+      },
+    );
     return responsePromise;
   };
 }

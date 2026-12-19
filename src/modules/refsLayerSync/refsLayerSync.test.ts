@@ -178,14 +178,32 @@ describe('refsLayerSync', () => {
     expect(mockSync).not.toHaveBeenCalled();
   });
 
-  test('GET /api/discover игнорируется даже при наличии guid в init.body', async () => {
+  test('не-POST запросы к /api/discover (GET, get и отсутствие method) игнорируются даже с guid в body', async () => {
     window.fetch = jest.fn(() => Promise.resolve(makeJsonResponse({ loot: [] })));
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
     await discoverPointAndDrainTimers('point-a', 'GET');
     await discoverPointAndDrainTimers('point-b', 'get');
+    await window.fetch('/api/discover', { body: JSON.stringify({ guid: 'point-c' }) });
+    await flushMicrotasks();
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
 
+    expect(mockSync).not.toHaveBeenCalled();
+  });
+
+  test('после disable новый POST /api/discover уходит по fast-path без clone() и без sync', async () => {
+    const response = makeJsonResponse({ loot: [] });
+    const cloneSpy = jest.spyOn(response, 'clone');
+    window.fetch = jest.fn(() => Promise.resolve(response));
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+    void refsLayerSync.disable();
+
+    await discoverPointAndDrainTimers('point-a');
+
+    expect(cloneSpy).not.toHaveBeenCalled();
     expect(mockSync).not.toHaveBeenCalled();
   });
 
@@ -271,33 +289,36 @@ describe('refsLayerSync', () => {
     expect(mockSync).not.toHaveBeenCalled();
   });
 
-  test('синхронная ошибка разбора аргументов в patchedFetch логируется один раз и не ломает fetch игры', async () => {
+  test('невалидный input у постороннего fetch не логирует ошибку модуля и не выжигает лимит лога', async () => {
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const response = makeJsonResponse({ loot: [] });
-    window.fetch = jest.fn(() => Promise.resolve(response));
+    const foreignResponse = makeJsonResponse({});
+    const brokenDiscoverResponse = makeJsonResponse({ loot: [] });
+    jest.spyOn(brokenDiscoverResponse, 'clone').mockImplementation(() => {
+      throw new Error('clone failed');
+    });
+    window.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(foreignResponse)
+      .mockResolvedValueOnce(brokenDiscoverResponse);
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
-    const brokenUrl = new URL('https://sbg-game.ru/api/discover');
-    jest.spyOn(brokenUrl, 'toString').mockImplementation(() => {
-      throw new Error('url toString failed');
-    });
-
-    const returned = await window.fetch(brokenUrl, {
-      method: 'POST',
-      body: JSON.stringify({ guid: 'point-a' }),
-    });
+    const rawCall: unknown = Reflect.apply(window.fetch, window, [null]);
+    await expect(Promise.resolve(rawCall)).resolves.toBe(foreignResponse);
     await flushMicrotasks();
     jest.advanceTimersByTime(100);
     await flushMicrotasks();
 
-    expect(returned).toBe(response);
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(mockSync).not.toHaveBeenCalled();
+
+    // Реальная ошибка на последующем discover по-прежнему должна попасть в лог.
+    await discoverPoint('point-a');
     expect(consoleError).toHaveBeenCalledTimes(1);
     expect(consoleError).toHaveBeenCalledWith(
       expect.stringContaining('[SVP refsLayerSync]'),
       expect.any(Error),
     );
-    expect(mockSync).not.toHaveBeenCalled();
   });
 
   test('синхронная ошибка response.clone() логируется один раз за включение и не ломает последующие вызовы', async () => {
