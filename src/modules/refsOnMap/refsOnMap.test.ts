@@ -1011,104 +1011,166 @@ describe('refsOnMap viewer', () => {
     expect((allFeatures[0].getProperties?.() ?? {}).isSelected).toBe(true);
   });
 
-  test('первый клик ставит cooldown на bottomStack, снимается через 400 мс', () => {
-    // Регрессия: click.target определяется браузером на момент dispatch'а
-    // click event, а не pointerup. Между OL pointerup и click handleMapClick
-    // успевает показать trash/cancel в нижнем правом углу - click уходит на
-    // свежепоявившуюся кнопку. CSS-класс с pointer-events:none на короткое
-    // окно блокирует это.
-    jest.useFakeTimers();
-    try {
-      setInventoryCache();
-      clickShowButton();
-      const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
-        (r) => r.value as IOlFeature,
-      );
-      (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-        (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-          callback(allFeatures[0]);
+  describe('защита bottomStack от случайного клика после тапа по карте', () => {
+    function getViewerFeatures(): IOlFeature[] {
+      if (map.addLayer.mock.calls.length === 0) return [];
+      const addedLayer = map.addLayer.mock.calls[0][0];
+      return addedLayer.getSource()?.getFeatures() ?? [];
+    }
+
+    function tapMapFeature(feature: IOlFeature | null): HTMLDivElement {
+      let mapElement = document.querySelector<HTMLDivElement>('#map');
+      if (!mapElement) {
+        mapElement = document.createElement('div');
+        mapElement.id = 'map';
+        document.body.appendChild(mapElement);
+      }
+      mapElement.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      map.forEachFeatureAtPixel.mockImplementation(
+        (_pixel: unknown, callback: (hit: IOlFeature) => void) => {
+          if (feature) callback(feature);
         },
       );
-      const stack = document.querySelector<HTMLElement>('.svp-refs-on-map-bottom-stack');
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
-
       const clickHandler = map._clickListeners[0];
       clickHandler({ pixel: [0, 0] });
-
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(true);
-
-      jest.advanceTimersByTime(399);
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(true);
-
-      jest.advanceTimersByTime(1);
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
-    } finally {
-      jest.useRealTimers();
+      return mapElement;
     }
-  });
 
-  test('повторный клик при уже непустом выборе НЕ ставит cooldown', () => {
-    // Cooldown нужен только в момент появления кнопок (0 selected -> >0).
-    // Если кнопки уже видны, повторный клик в их зону - обычный клик,
-    // блокировка не нужна.
-    jest.useFakeTimers();
-    try {
+    test('блокирует завершающий click по кнопкам и режимам bottomStack при первом выборе точки', () => {
+      const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      try {
+        setInventoryCache();
+        clickShowButton();
+        const features = getViewerFeatures();
+
+        tapMapFeature(features[0] ?? null);
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+        const trash = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-trash');
+        const keepRadio = document.querySelector<HTMLInputElement>(
+          '.svp-refs-on-map-mode__option--keep input[type="radio"]',
+        );
+
+        cancel?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        trash?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(confirmSpy).not.toHaveBeenCalled();
+
+        const radioAllowed = keepRadio?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(radioAllowed).toBe(false);
+      } finally {
+        confirmSpy.mockRestore();
+      }
+    });
+
+    test('блокирует завершающий click и при довыборе второй точки, и при тапе без смены выбора', () => {
       setInventoryCache();
       clickShowButton();
-      const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
-        (r) => r.value as IOlFeature,
-      );
-      // Первый клик на одну фичу - cooldown ставится.
-      (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-        (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-          callback(allFeatures[0]);
-        },
-      );
-      const stack = document.querySelector<HTMLElement>('.svp-refs-on-map-bottom-stack');
-      const clickHandler = map._clickListeners[0];
-      clickHandler({ pixel: [0, 0] });
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(true);
+      const features = getViewerFeatures();
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
 
-      // Перематываем cooldown.
-      jest.advanceTimersByTime(400);
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
+      tapMapFeature(features[0] ?? null);
+      tapMapFeature(features[1] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
 
-      // Второй клик на другую фичу - уже непустой выбор, cooldown НЕ ставится.
-      (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-        (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-          callback(allFeatures[1]);
-        },
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
       );
-      clickHandler({ pixel: [0, 0] });
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
 
-  test('hideViewer сбрасывает pending cooldown', () => {
-    jest.useFakeTimers();
-    try {
+      tapMapFeature(null);
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+      );
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
+    });
+
+    test('сразу пропускает осознанный второй тап, начавшийся внутри bottomStack, без задержки и без pointer-events: none', () => {
       setInventoryCache();
       clickShowButton();
-      const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
-        (r) => r.value as IOlFeature,
-      );
-      (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-        (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-          callback(allFeatures[0]);
-        },
-      );
+      const features = getViewerFeatures();
       const stack = document.querySelector<HTMLElement>('.svp-refs-on-map-bottom-stack');
-      const clickHandler = map._clickListeners[0];
-      clickHandler({ pixel: [0, 0] });
-      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(true);
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
 
-      clickCloseButton();
+      tapMapFeature(features[0] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
       expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
-    } finally {
-      jest.useRealTimers();
-    }
+
+      cancel?.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+      );
+      expect(features[0]?.getProperties?.().isSelected).toBe(false);
+    });
+
+    test('не блокирует клавиатурную и программную активацию (detail === 0) сразу после тапа по карте', () => {
+      setInventoryCache();
+      clickShowButton();
+      const features = getViewerFeatures();
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+
+      tapMapFeature(features[0] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+      cancel?.click();
+      expect(features[0]?.getProperties?.().isSelected).toBe(false);
+    });
+
+    test('hideViewer снимает подписку pointerdown с document и сбрасывает флаг блокировки', () => {
+      const removeListenerSpy = jest.spyOn(document, 'removeEventListener');
+      try {
+        setInventoryCache();
+        clickShowButton();
+        const features = getViewerFeatures();
+
+        tapMapFeature(features[0] ?? null);
+        clickCloseButton();
+
+        const removedPointerDown = removeListenerSpy.mock.calls.some(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(removedPointerDown).toBe(true);
+      } finally {
+        removeListenerSpy.mockRestore();
+      }
+    });
+
+    test('styles.css выравнивает элементы bottomStack по правому краю и не отключает pointer-events на контейнере', () => {
+      const style = document.createElement('style');
+      style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
+      document.head.appendChild(style);
+      try {
+        const sheet = style.sheet;
+        if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
+        const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
+        const rules = Array.from(sheet.cssRules).filter(isStyleRule);
+
+        const stackRule = rules.find(
+          (rule) => rule.selectorText === '.svp-refs-on-map-bottom-stack',
+        );
+        expect(stackRule?.style.getPropertyValue('align-items')).toBe('flex-end');
+
+        const hasStackPointerEventsNone = rules.some(
+          (rule) =>
+            rule.selectorText.includes('svp-refs-on-map-bottom-stack') &&
+            rule.style.getPropertyValue('pointer-events') === 'none',
+        );
+        expect(hasStackPointerEventsNone).toBe(false);
+      } finally {
+        style.remove();
+      }
+    });
   });
 });
 

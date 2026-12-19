@@ -54,15 +54,6 @@ const HIDDEN_SVP_LAYER_NAMES = ['svp-draw-tools', 'svp-star-center-highlight'];
  * на DOM-мутации в этом модуле.
  */
 const VIEWER_BODY_CLASS = 'svp-refs-on-map-viewer-open';
-// Длительность блокировки pointer-events на bottomStack после первого
-// выделения точки. Браузер определяет click.target по элементу под
-// курсором НА МОМЕНТ dispatch'а click event (а не pointerup), и за
-// микросекунды между OL pointerup-handler'ом и click event наш handleMapClick
-// успевает показать trash/cancel/radio в нижнем правом углу. Если тап был
-// в зоне будущих кнопок, click уходит на свежепоявившуюся кнопку. Окно
-// 400 мс покрывает tap-delay браузера (~300 мс) с запасом.
-const BOTTOM_STACK_COOLDOWN_MS = 400;
-const BOTTOM_STACK_COOLDOWN_CLASS = 'svp-refs-on-map-bottom-stack--cooldown';
 const TEAM_BATCH_SIZE = 5;
 const TEAM_BATCH_DELAY_MS = 100;
 const AMOUNT_ZOOM = 15;
@@ -331,6 +322,14 @@ let beforeOpenInventoryHidden = false;
 let beforeOpenRegionPickerActive = false;
 let layersHiddenByViewer: IOlLayer[] = [];
 let pinchRotateControl: IDragPanControl | null = null;
+/*
+ * Начался ли последний pointerdown вне bottomStack. OpenLayers вызывает
+ * map.on('click') синхронно внутри pointerup раньше браузерного click: если под
+ * пальцем раскрылся или расширился bottomStack, завершающий click (detail > 0)
+ * прилетает уже в кнопку стека и отменяется в capture-фазе.
+ */
+let pointerDownOutsideBottomStack = false;
+let detachBottomStackPointerTracker: (() => void) | null = null;
 // Персистентный режим защиты своих ключей при массовом удалении. Сохраняется
 // в localStorage (svp_refsOnMap.ownTeamMode), переживает закрытие viewer'а и
 // перезагрузку страницы. До первого showViewer хранит дефолт keepOne. Реальное
@@ -1314,28 +1313,24 @@ function clearSelection(): void {
   updateSelectionUi();
 }
 
-// Таймер cooldown'а bottomStack. Хранится в module-state, чтобы повторный
-// клик в первые BOTTOM_STACK_COOLDOWN_MS не запускал параллельный таймер,
-// сдвигая окно: пользователь, тапнувший дважды подряд, получит окно
-// блокировки одной длины, а не суммарное.
-let bottomStackCooldownTimer: ReturnType<typeof setTimeout> | null = null;
-
-function applyBottomStackClickCooldown(): void {
-  if (!bottomStack) return;
-  bottomStack.classList.add(BOTTOM_STACK_COOLDOWN_CLASS);
-  if (bottomStackCooldownTimer !== null) clearTimeout(bottomStackCooldownTimer);
-  bottomStackCooldownTimer = setTimeout(() => {
-    bottomStackCooldownTimer = null;
-    bottomStack?.classList.remove(BOTTOM_STACK_COOLDOWN_CLASS);
-  }, BOTTOM_STACK_COOLDOWN_MS);
+function trackBottomStackPointerOrigin(): () => void {
+  pointerDownOutsideBottomStack = false;
+  const onPointerDown = (event: Event): void => {
+    const target = event.target;
+    pointerDownOutsideBottomStack =
+      bottomStack !== null && (!(target instanceof Node) || !bottomStack.contains(target));
+  };
+  document.addEventListener('pointerdown', onPointerDown, true);
+  return () => {
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    pointerDownOutsideBottomStack = false;
+  };
 }
 
-function clearBottomStackClickCooldown(): void {
-  if (bottomStackCooldownTimer !== null) {
-    clearTimeout(bottomStackCooldownTimer);
-    bottomStackCooldownTimer = null;
-  }
-  bottomStack?.classList.remove(BOTTOM_STACK_COOLDOWN_CLASS);
+function suppressOrphanBottomStackClick(event: MouseEvent): void {
+  if (!pointerDownOutsideBottomStack || event.detail === 0) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
 }
 
 function handleMapClick(event: IOlMapEvent): void {
@@ -1349,12 +1344,6 @@ function handleMapClick(event: IOlMapEvent): void {
   // с team=undefined попадёт в unknownProtected (fail-safe), удаление её
   // защитит. При delete фильтра нет - team не нужен для payload.
   // Блокировка по teamsLoading ушла из selection в trashButton.
-  //
-  // wasEmptySelection отслеживается ДО селекции, чтобы понять, появятся
-  // ли кнопки в нижнем правом углу как следствие этого клика (переход
-  // 0 selected -> >0). Только в этот момент нужен cooldown - повторные
-  // клики в зону уже видимых кнопок не вызывают появления нового UI.
-  const wasEmptySelection = !refsSource.getFeatures().some(isFeatureSelected);
   const underPixel: IOlFeature[] = [];
   olMap.forEachFeatureAtPixel(
     event.pixel,
@@ -1373,10 +1362,7 @@ function handleMapClick(event: IOlMapEvent): void {
     requestTeamLoadForFeatureIfNeeded(feature);
     changed = true;
   }
-  if (changed) {
-    updateSelectionUi();
-    if (wasEmptySelection) applyBottomStackClickCooldown();
-  }
+  if (changed) updateSelectionUi();
 }
 
 // ── deletion UI ──────────────────────────────────────────────────────────────
@@ -2176,6 +2162,9 @@ function showViewer(): void {
   // флаг inviewHookEnabled.
   inviewHookEnabled = true;
 
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = trackBottomStackPointerOrigin();
+
   mapClickHandler = handleMapClick;
   olMap.on?.('click', mapClickHandler);
 
@@ -2205,11 +2194,8 @@ function hideViewer(): void {
   // перечитает её через loadRefsOnMapSettings.
   hideProgress();
   resetTeamLoadState();
-  // Сбрасываем pending cooldown, если viewer закрыли до его срабатывания:
-  // bottomStack уйдёт в display:none, но без clear таймер задержался бы и
-  // снимал/добавлял класс на скрытом контейнере, что безвредно, но
-  // некорректно по семантике.
-  clearBottomStackClickCooldown();
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   // teamCache очищается между сессиями viewer: точка могла быть перекапчурена
   // другой командой, пока viewer был закрыт. Повторный showViewer загрузит
   // команды заново через /inview-hook и active pull. Цена - повторные fetch
@@ -2565,6 +2551,7 @@ export const refsOnMap: IFeatureModule = {
           bottomStack = document.createElement('div');
           bottomStack.className = 'svp-refs-on-map-bottom-stack';
           bottomStack.style.display = 'none';
+          bottomStack.addEventListener('click', suppressOrphanBottomStackClick, true);
           document.body.appendChild(bottomStack);
 
           trashButton = createTrashButton(() => {
@@ -2646,6 +2633,8 @@ function cleanupEnableSideEffects(): void {
   layersHiddenByViewer = [];
   pinchRotateControl = null;
   beforeOpenRegionPickerActive = false;
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   resetTeamLoadState();
 
   if (olMap && refsLayer) {
@@ -2706,6 +2695,7 @@ function cleanupEnableSideEffects(): void {
   selectionInfoToDeleteRow = null;
 
   if (bottomStack) {
+    bottomStack.removeEventListener('click', suppressOrphanBottomStackClick, true);
     bottomStack.remove();
     bottomStack = null;
   }
