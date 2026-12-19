@@ -76,13 +76,13 @@
 ### Алгоритм (fast mode)
 
 1. Перехватчик `window.fetch` отслеживает успешный ответ `POST /api/discover` (`response.ok`), ставит флаг `discoverPending` и асинхронно проверяет клон тела на наличие поля `error` (при ошибке или сбое парсинга ожидание немедленно снимается, а при валидном теле запускается страховочный таймер сброса, чтобы медленная доставка ответа по сети не сбрасывала ожидание до `doDiscovery`)
-2. Перехватчик `localStorage.setItem` ждёт записи в `inventory-cache` при активном `discoverPending`, синхронно сбрасывает ожидание и ставит `runCleanup` в микротаску
+2. Перехватчик `localStorage.setItem` ждёт внешней записи игры в `inventory-cache` при активном `discoverPending` (собственные записи `updateInventoryCache` игнорируются), синхронно сбрасывает ожидание и ставит `runCleanup` в микротаску
 3. Проверка: `inventoryLimit - currentCount < minFreeSlots`
 4. `calculateDeletions`: группировка по уровню/точке, определение излишка, FIFO
 5. Ключи проходят guard: mode=fast, limit != -1, `isProtectionFlagSupportAvailable` (у всех реф-стопок есть поле `f`, включая `f: null`; отсутствие `f` и mix-кэш блокируют); заблокированные и избранные точки (бит 0b10 lock или 0b01 favorite) исключены из расчёта; если активен `favoritesMigration` и legacy IDB непуст - режим ключей принудительно `off`
-6. `deleteInventoryItems`: финальный guard с перечитыванием свежего `inventory-cache` и проверкой каждой точки на актуальные lock/favorite-биты
-7. `updateInventoryCache`: точечное уменьшение `a` по `guid` без фильтрации по известным типам, чтобы не стирать спецпредметы и будущие типы записей
-8. Тост с итогом
+6. `deleteInventoryItems`: финальный guard с перечитыванием свежего `inventory-cache` и проверкой каждой точки на актуальные lock/favorite-биты; запросы `DELETE` отправляются последовательно по типам предметов с вызовом `onGroupDeleted` после каждой успешной группы
+7. `onGroupDeleted`: погрупповое обновление кэша через `updateInventoryCache` (точечное уменьшение `a` по `guid` без фильтрации неизвестных типов и с защитой уже удалённых в текущем прогоне групп от перезаписи старым снимком игры), обновление `#self-info__inv` вплоть до `0`, а для ключей - `#i-ref` и `syncRefsCountForPoints`
+8. Тост с итогом (при сбое промежуточной группы прогресс предыдущих групп сохраняется и выводится сводка частичной очистки с причиной ошибки)
 
 ### Алгоритм (slow mode)
 
@@ -107,4 +107,4 @@
 | `nativeGarbageGuard.ts` | Принудительное отключение нативного «Сборщика мусора» SBG 0.6.1 (POST /api/settings + DOM)       |
 | `styles.css`            | Стили панели настроек, прогресс-бара slow mode                                                   |
 
-🤖 Generated with Gemini 4 Neon
+🤖 Generated with Gemini 4 Neon and Gemini 4 Carbon (High)
