@@ -1,10 +1,19 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   colorWithAlpha,
   getTeamColor,
   refsOnMap,
   uninstallInviewFetchHookForTest,
 } from './refsOnMap';
-import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
+import type {
+  IOlFeature,
+  IOlInteraction,
+  IOlLayer,
+  IOlMap,
+  IOlVectorSource,
+  IOlView,
+} from '../../core/olMap';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -99,9 +108,13 @@ function makeLayer(
 function makeMap(
   layers: IOlLayer[],
   view: IOlView,
+  interactions: IOlInteraction[] = [],
 ): IOlMap & {
   _clickListeners: ((event: unknown) => void)[];
   _moveendListeners: (() => void)[];
+  addLayer: jest.MockedFunction<IOlMap['addLayer']>;
+  removeLayer: jest.MockedFunction<IOlMap['removeLayer']>;
+  forEachFeatureAtPixel: jest.Mock;
 } {
   const clickListeners: ((event: unknown) => void)[] = [];
   const moveendListeners: (() => void)[] = [];
@@ -111,7 +124,7 @@ function makeMap(
     getView: () => view,
     getSize: () => [800, 600],
     getLayers: () => ({ getArray: () => layers }),
-    getInteractions: () => ({ getArray: () => [] }),
+    getInteractions: () => ({ getArray: () => interactions }),
     addLayer: jest.fn(),
     removeLayer: jest.fn(),
     updateSize: jest.fn(),
@@ -167,9 +180,11 @@ function mockOl(): void {
         .mockImplementation(() => makeSource()) as unknown as new () => IOlVectorSource,
     },
     layer: {
-      Vector: jest.fn().mockImplementation(() => makeLayer('svp-refs-on-map')) as unknown as new (
-        options: Record<string, unknown>,
-      ) => IOlLayer,
+      Vector: jest
+        .fn()
+        .mockImplementation((options?: { source?: IOlVectorSource }) =>
+          makeLayer('svp-refs-on-map', options?.source ?? null),
+        ) as unknown as new (options: Record<string, unknown>) => IOlLayer,
     },
     Feature: jest.fn().mockImplementation(() => {
       const feature: IOlFeature = {
@@ -358,9 +373,8 @@ describe('refsOnMap getTeamColor', () => {
 // ── enable / disable ─────────────────────────────────────────────────────────
 
 jest.mock('../../core/olMap', () => ({
+  ...jest.requireActual<typeof import('../../core/olMap')>('../../core/olMap'),
   getOlMap: jest.fn(),
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- requireActual returns any
-  findLayerByName: jest.requireActual('../../core/olMap').findLayerByName,
 }));
 
 jest.mock('../../core/refsHighlightSync', () => ({
@@ -376,7 +390,7 @@ jest.mock('../../core/playerTeam', () => ({
   getPlayerTeam: jest.fn(),
 }));
 
-import { getOlMap } from '../../core/olMap';
+import { findLayerByName, getOlMap } from '../../core/olMap';
 import { getPlayerTeam } from '../../core/playerTeam';
 import * as refsDeletionMigrationGate from '../../core/refsDeletionMigrationGate';
 
@@ -732,11 +746,6 @@ describe('refsOnMap viewer', () => {
   });
 
   test('viewer body-class ставится при открытии и снимается при закрытии', () => {
-    // body-class svp-refs-on-map-viewer-open включает CSS-правила, скрывающие
-    // .ol-rotate, .ol-scale-line, .region-picker и .svp-ol-stack-item на
-    // время работы viewer'а. Через class, а не inline-style, потому что
-    // .svp-ol-stack-item может появляться MID-viewer через MutationObserver
-    // в core/olControlStack - inline-style не покрыл бы future-кнопки.
     setInventoryCache();
     expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
     clickShowButton();
@@ -745,40 +754,209 @@ describe('refsOnMap viewer', () => {
     expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
   });
 
-  test('viewer скрывает игровые слои и svp-draw-tools', () => {
-    // Игровые слои points/lines/regions скрываются - наша карта точек
-    // подменяет визуал. svp-draw-tools (линии/полигоны drawTools) также
-    // скрываем, чтобы они не пересекались с кружками ключей.
+  test('viewer скрывает игровые слои, svp-draw-tools и svp-star-center-highlight, не трогая подложку и уже скрытые слои', () => {
+    const baseLayer = makeLayer('osm', makeSource());
     const drawLayer = makeLayer('svp-draw-tools', makeSource());
-    map.getLayers().getArray().push(drawLayer);
+    const starHighlightLayer = makeLayer('svp-star-center-highlight', makeSource());
+    const preHiddenLayer = makeLayer('lines-custom', makeSource());
+    preHiddenLayer.setVisible?.(false);
+    map.getLayers().getArray().push(baseLayer, drawLayer, starHighlightLayer, preHiddenLayer);
 
     setInventoryCache();
     clickShowButton();
 
-    for (const layer of map.getLayers().getArray()) {
-      const name = layer.get('name');
-      if (
-        name === 'points' ||
-        name === 'lines' ||
-        name === 'regions' ||
-        name === 'svp-draw-tools'
-      ) {
-        expect((layer as IOlLayer & { _visible: boolean })._visible).toBe(false);
-      }
+    for (const layerName of [
+      'points',
+      'lines',
+      'regions',
+      'svp-draw-tools',
+      'svp-star-center-highlight',
+    ]) {
+      expect(findLayerByName(map, layerName)?.getVisible?.()).toBe(false);
     }
+    expect(baseLayer.getVisible?.()).toBe(true);
+    expect(preHiddenLayer.getVisible?.()).toBe(false);
 
     clickCloseButton();
 
-    for (const layer of map.getLayers().getArray()) {
-      const name = layer.get('name');
-      if (
-        name === 'points' ||
-        name === 'lines' ||
-        name === 'regions' ||
-        name === 'svp-draw-tools'
-      ) {
-        expect((layer as IOlLayer & { _visible: boolean })._visible).toBe(true);
+    for (const layerName of [
+      'points',
+      'lines',
+      'regions',
+      'svp-draw-tools',
+      'svp-star-center-highlight',
+    ]) {
+      expect(findLayerByName(map, layerName)?.getVisible?.()).toBe(true);
+    }
+    expect(baseLayer.getVisible?.()).toBe(true);
+    expect(preHiddenLayer.getVisible?.()).toBe(false);
+  });
+
+  test('viewer временно выключает активный .region-picker и восстанавливает его при закрытии', () => {
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control active';
+    let countRegions = true;
+    regionPicker.addEventListener('click', () => {
+      countRegions = !countRegions;
+      regionPicker.classList.toggle('active', countRegions);
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(countRegions).toBe(false);
+    expect(regionPicker.classList.contains('active')).toBe(false);
+
+    clickCloseButton();
+    expect(countRegions).toBe(true);
+    expect(regionPicker.classList.contains('active')).toBe(true);
+  });
+
+  test('viewer не включает выключенный .region-picker при открытии и закрытии', () => {
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control';
+    let clickCount = 0;
+    regionPicker.addEventListener('click', () => {
+      clickCount++;
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    clickCloseButton();
+    expect(clickCount).toBe(0);
+  });
+
+  test('viewer закрывает открытую панель инструментов drawTools через кнопку закрытия', () => {
+    const toolbar = document.createElement('div');
+    toolbar.className = 'svp-draw-tools-toolbar svp-draw-tools-toolbar-open';
+    const closeToolbarButton = document.createElement('button');
+    closeToolbarButton.className = 'svp-draw-tools-close-button';
+    let closeClicks = 0;
+    closeToolbarButton.addEventListener('click', () => {
+      closeClicks++;
+      toolbar.classList.remove('svp-draw-tools-toolbar-open');
+    });
+    toolbar.appendChild(closeToolbarButton);
+    document.body.appendChild(toolbar);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(closeClicks).toBe(1);
+    expect(toolbar.classList.contains('svp-draw-tools-toolbar-open')).toBe(false);
+  });
+
+  test('viewer временно отключает активный PinchRotate и не включает изначально неактивный', () => {
+    class FakePinchRotate implements IOlInteraction {
+      private active: boolean;
+      constructor(initialActive = true) {
+        this.active = initialActive;
       }
+      setActive(active: boolean): void {
+        this.active = active;
+      }
+      getActive(): boolean {
+        return this.active;
+      }
+    }
+
+    const activePinch = new FakePinchRotate(true);
+    const inactivePinch = new FakePinchRotate(false);
+    map.getInteractions().getArray().push(activePinch, inactivePinch);
+    if (window.ol) {
+      window.ol.interaction = {
+        PinchRotate: FakePinchRotate,
+      };
+    }
+
+    setInventoryCache();
+    clickShowButton();
+    expect(activePinch.getActive()).toBe(false);
+    expect(inactivePinch.getActive()).toBe(false);
+
+    clickCloseButton();
+    expect(activePinch.getActive()).toBe(true);
+    expect(inactivePinch.getActive()).toBe(false);
+  });
+
+  test('disable модуля при открытом viewer снимает body-class и возвращает слои и режимы карты', async () => {
+    class FakePinchRotate implements IOlInteraction {
+      private active = true;
+      setActive(active: boolean): void {
+        this.active = active;
+      }
+      getActive(): boolean {
+        return this.active;
+      }
+    }
+
+    const activePinch = new FakePinchRotate();
+    const drawLayer = makeLayer('svp-draw-tools', makeSource());
+    map.getLayers().getArray().push(drawLayer);
+    map.getInteractions().getArray().push(activePinch);
+    if (window.ol) {
+      window.ol.interaction = {
+        PinchRotate: FakePinchRotate,
+      };
+    }
+
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control active';
+    regionPicker.addEventListener('click', () => {
+      regionPicker.classList.toggle('active');
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(true);
+    expect(drawLayer.getVisible?.()).toBe(false);
+    expect(activePinch.getActive()).toBe(false);
+    expect(regionPicker.classList.contains('active')).toBe(false);
+
+    await refsOnMap.disable();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
+    expect(drawLayer.getVisible?.()).toBe(true);
+    expect(activePinch.getActive()).toBe(true);
+    expect(regionPicker.classList.contains('active')).toBe(true);
+  });
+
+  test('styles.css скрывает контролы карты и панель drawTools при открытом viewer, оставляя .ol-zoom видимым', () => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
+    document.head.appendChild(style);
+    try {
+      const sheet = style.sheet;
+      if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
+      const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
+      const hiddenRules = Array.from(sheet.cssRules)
+        .filter(isStyleRule)
+        .filter((rule) => rule.style.getPropertyValue('display') === 'none');
+
+      document.body.classList.add('svp-refs-on-map-viewer-open');
+      for (const className of [
+        'ol-rotate',
+        'ol-scale-line',
+        'ol-attribution',
+        'region-picker',
+        'svp-ol-stack-item',
+        'svp-draw-tools-toolbar',
+      ]) {
+        const control = document.createElement('div');
+        control.className = className;
+        document.body.appendChild(control);
+        const isHidden = hiddenRules.some((rule) => control.matches(rule.selectorText));
+        expect(isHidden).toBe(true);
+      }
+
+      const zoomControl = document.createElement('div');
+      zoomControl.className = 'ol-zoom';
+      document.body.appendChild(zoomControl);
+      const isZoomHidden = hiddenRules.some((rule) => zoomControl.matches(rule.selectorText));
+      expect(isZoomHidden).toBe(false);
+    } finally {
+      document.body.classList.remove('svp-refs-on-map-viewer-open');
+      style.remove();
     }
   });
 

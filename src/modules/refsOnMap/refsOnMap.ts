@@ -2,8 +2,15 @@ import type { IFeatureModule } from '../../core/moduleRegistry';
 import { $, injectStyles, removeStyles } from '../../core/dom';
 import { isRecord } from '../../core/isRecord';
 import { t } from '../../core/l10n';
-import { getOlMap } from '../../core/olMap';
-import type { IOlFeature, IOlMap, IOlLayer, IOlMapEvent, IOlVectorSource } from '../../core/olMap';
+import { createPinchRotateControl, getOlMap } from '../../core/olMap';
+import type {
+  IDragPanControl,
+  IOlFeature,
+  IOlMap,
+  IOlLayer,
+  IOlMapEvent,
+  IOlVectorSource,
+} from '../../core/olMap';
 import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
@@ -36,15 +43,16 @@ import css from './styles.css?inline';
 const MODULE_ID = 'refsOnMap';
 const REFS_TAB_INDEX = '3';
 const GAME_LAYER_NAMES = ['points', 'lines', 'regions'];
-// Слои других SVP-модулей, которые viewer гасит вместе с игровыми, чтобы их
-// геометрия (линии/полигоны drawTools) не путалась с кружками ключей.
-const HIDDEN_SVP_LAYER_NAMES = ['svp-draw-tools'];
-// body-class, по которому CSS-правила в styles.css скрывают .ol-rotate,
-// .ol-scale-line, .region-picker и все .svp-ol-stack-item (кнопки в стеке
-// под region-picker от drawTools / drawingRestrictions). Через body-class,
-// а не через inline-style: количество .svp-ol-stack-item может меняться
-// MID-viewer через MutationObserver в core/olControlStack, и новые кнопки
-// обязаны скрываться без подписки на DOM-мутации в этом модуле.
+/*
+ * Векторные слои других модулей SVP, чья геометрия на карте путалась бы с
+ * кружками и выделением ключей.
+ */
+const HIDDEN_SVP_LAYER_NAMES = ['svp-draw-tools', 'svp-star-center-highlight'];
+/*
+ * Класс на body включает CSS-правила скрытия контролов карты в styles.css, чтобы
+ * элементы стека из MutationObserver в core/olControlStack скрывались без подписки
+ * на DOM-мутации в этом модуле.
+ */
 const VIEWER_BODY_CLASS = 'svp-refs-on-map-viewer-open';
 // Длительность блокировки pointer-events на bottomStack после первого
 // выделения точки. Браузер определяет click.target по элементу под
@@ -320,6 +328,9 @@ let beforeOpenFollow: string | null = null;
 // безусловно добавляет .hidden, и без сохранения prior state restoreGameUi
 // не знает, надо ли отнимать класс.
 let beforeOpenInventoryHidden = false;
+let beforeOpenRegionPickerActive = false;
+let layersHiddenByViewer: IOlLayer[] = [];
+let pinchRotateControl: IDragPanControl | null = null;
 // Персистентный режим защиты своих ключей при массовом удалении. Сохраняется
 // в localStorage (svp_refsOnMap.ownTeamMode), переживает закрытие viewer'а и
 // перезагрузку страницы. До первого showViewer хранит дефолт keepOne. Реальное
@@ -1942,12 +1953,23 @@ function resetTeamLoadState(): void {
 
 function setGameLayersVisible(visible: boolean): void {
   if (!olMap) return;
+  if (visible) {
+    for (const layer of layersHiddenByViewer) {
+      layer.setVisible?.(true);
+    }
+    layersHiddenByViewer = [];
+    return;
+  }
+  layersHiddenByViewer = [];
   for (const layer of olMap.getLayers().getArray()) {
     const name = layer.get('name');
     if (typeof name !== 'string') continue;
-    const isGameLayer = GAME_LAYER_NAMES.some((n) => name.startsWith(n));
+    const isGameLayer = GAME_LAYER_NAMES.some((prefix) => name.startsWith(prefix));
     const isHiddenSvpLayer = HIDDEN_SVP_LAYER_NAMES.includes(name);
-    if (isGameLayer || isHiddenSvpLayer) layer.setVisible?.(visible);
+    if (!isGameLayer && !isHiddenSvpLayer) continue;
+    if (layer.getVisible?.() === false) continue;
+    layer.setVisible?.(false);
+    layersHiddenByViewer.push(layer);
   }
 }
 
@@ -1993,6 +2015,25 @@ function hideGameUi(): void {
   const layers = document.getElementById('layers');
   if (layers instanceof HTMLElement) layers.style.display = 'none';
 
+  /*
+   * При активном .region-picker игровой map.on('click') показывает тост подсчёта
+   * регионов на каждый тап даже при скрытом слое regions, а сама кнопка в viewer
+   * скрыта через CSS. Временно выключаем режим штатным кликом и возвращаем при выходе.
+   */
+  const regionPicker = $('.region-picker');
+  beforeOpenRegionPickerActive =
+    regionPicker instanceof HTMLElement && regionPicker.classList.contains('active');
+  if (beforeOpenRegionPickerActive && regionPicker instanceof HTMLElement) {
+    regionPicker.click();
+  }
+
+  const drawToolsClose = $(
+    '.svp-draw-tools-toolbar.svp-draw-tools-toolbar-open .svp-draw-tools-close-button',
+  );
+  if (drawToolsClose instanceof HTMLElement) {
+    drawToolsClose.click();
+  }
+
   document.body.classList.add(VIEWER_BODY_CLASS);
 }
 
@@ -2018,6 +2059,14 @@ function restoreGameUi(): void {
   if (layers instanceof HTMLElement) layers.style.display = '';
 
   document.body.classList.remove(VIEWER_BODY_CLASS);
+
+  if (beforeOpenRegionPickerActive) {
+    beforeOpenRegionPickerActive = false;
+    const regionPicker = $('.region-picker');
+    if (regionPicker instanceof HTMLElement && !regionPicker.classList.contains('active')) {
+      regionPicker.click();
+    }
+  }
 }
 
 // ── viewer ───────────────────────────────────────────────────────────────────
@@ -2055,6 +2104,8 @@ function showViewer(): void {
 
   disableFollowMode();
   view.setRotation(0);
+  pinchRotateControl = createPinchRotateControl(olMap);
+  pinchRotateControl.disable();
   hideGameUi();
   setGameLayersVisible(false);
 
@@ -2181,6 +2232,8 @@ function hideViewer(): void {
   updateSelectionUi();
 
   setGameLayersVisible(true);
+  pinchRotateControl?.restore();
+  pinchRotateControl = null;
   restoreGameUi();
 
   if (closeButton) closeButton.style.display = 'none';
@@ -2590,6 +2643,9 @@ function cleanupEnableSideEffects(): void {
   inviewHookEnabled = false;
   ownTeamMode = 'keepOne';
   viewMoveHandler = null;
+  layersHiddenByViewer = [];
+  pinchRotateControl = null;
+  beforeOpenRegionPickerActive = false;
   resetTeamLoadState();
 
   if (olMap && refsLayer) {
