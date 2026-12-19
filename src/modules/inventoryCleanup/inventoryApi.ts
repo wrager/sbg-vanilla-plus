@@ -72,6 +72,12 @@ function groupByType(deletions: readonly IDeletionEntry[]): Map<number, IDeletio
 /** Типы предметов, удаление которых разрешено. Спецпредметы (вёники) защищены. */
 const DELETABLE_TYPES = new Set([ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE]);
 
+let internalCacheWriteDepth = 0;
+
+export function isInternalInventoryCacheWrite(): boolean {
+  return internalCacheWriteDepth > 0;
+}
+
 export async function deleteInventoryItems(
   deletions: readonly IDeletionEntry[],
   options?: IDeleteInventoryOptions,
@@ -246,5 +252,10 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
     }
   }
 
-  localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  internalCacheWriteDepth++;
+  try {
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  } finally {
+    internalCacheWriteDepth--;
+  }
 }

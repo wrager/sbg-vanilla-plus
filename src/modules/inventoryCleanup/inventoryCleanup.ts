@@ -11,6 +11,7 @@ import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettin
 import { installNativeGarbageGuard, uninstallNativeGarbageGuard } from './nativeGarbageGuard';
 import {
   deleteInventoryItems,
+  isInternalInventoryCacheWrite,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -310,7 +311,8 @@ function installSetItemInterceptor(): void {
 
   const wrapper = function (key: string, value: string): void {
     nativeSetItem.call(localStorage, key, value);
-    if (key === INVENTORY_CACHE_KEY && discoverPending) {
+    // Собственная запись updateInventoryCache не должна гасить ожидание записи игры.
+    if (key === INVENTORY_CACHE_KEY && discoverPending && !isInternalInventoryCacheWrite()) {
       cancelDiscoverPending();
       /*
        * Запускаем очистку в следующей микротаске, чтобы игра завершила
