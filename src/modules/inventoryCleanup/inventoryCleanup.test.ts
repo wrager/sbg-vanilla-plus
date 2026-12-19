@@ -1862,7 +1862,7 @@ describe('inventoryCleanup module', () => {
       expect(showToastSpy).toHaveBeenCalledWith('Очистка (8): Co5 ×8');
     });
 
-    test('при частичном сбое сохраняет прогресс успешной группы и оставляет неудалённые ключи в кэше', async () => {
+    test('при частичном сбое сохраняет прогресс успешной группы, останавливается перед третьей и показывает частичную сводку', async () => {
       let inventoryCallIndex = 0;
       fetchMock.mockImplementation((input: RequestInfo | URL) => {
         const url = extractRequestUrl(input);
@@ -1884,6 +1884,7 @@ describe('inventoryCleanup module', () => {
       const settings = defaultCleanupSettings();
       settings.limits.cores[5] = 3;
       settings.limits.cores[1] = 0;
+      settings.limits.catalysers[3] = 1;
       settings.limits.referencesMode = 'fast';
       settings.limits.referencesFastLimit = 1;
       saveCleanupSettings(settings);
@@ -1893,6 +1894,7 @@ describe('inventoryCleanup module', () => {
         JSON.stringify([
           { g: 'c1', t: 1, l: 5, a: 8 },
           { g: 'c2', t: 1, l: 1, a: 4 },
+          { g: 'k1', t: 2, l: 3, a: 4 },
           { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
         ]),
       );
@@ -1904,6 +1906,7 @@ describe('inventoryCleanup module', () => {
       expect(inventoryDeleteCalls()).toHaveLength(2);
       expect(readRawInventoryCache()).toEqual([
         { g: 'c1', t: 1, l: 5, a: 3 },
+        { g: 'k1', t: 2, l: 3, a: 4 },
         { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
       ]);
       expect(invElement.textContent).toBe('2500');
@@ -1913,7 +1916,11 @@ describe('inventoryCleanup module', () => {
         '[SVP inventoryCleanup] Ошибка удаления:',
         'HTTP 429',
       );
-      expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        'Частичная очистка (9): Co5 ×5, Co1 ×4. Ошибка: HTTP 429',
+        { type: 'error' },
+      );
     });
 
     test('при частичном сбое после успешной группы ключей обновляет #i-ref и syncRefsCountForPoints', async () => {
@@ -1967,10 +1974,55 @@ describe('inventoryCleanup module', () => {
         expect(referenceElement.textContent).toBe('КЛЮЧ 1/100');
         expect(syncRefsSpy).toHaveBeenCalledTimes(1);
         expect(syncRefsSpy).toHaveBeenCalledWith(['p1']);
-        expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
+        expect(showToastSpy).toHaveBeenCalledTimes(1);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Частичная очистка (4): Ref ×4. Ошибка: HTTP 429',
+          { type: 'error' },
+        );
       } finally {
         calculateSpy.mockRestore();
       }
+    });
+
+    test('при сбое первой группы показывает обычную ошибку очистки без изменения кэша и останавливается', async () => {
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          return Promise.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 8 },
+        { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+      ]);
+      expect(invElement.textContent).toBe('2950');
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
     });
 
     test('при полном успехе нескольких групп вычитает каждую группу один раз и синхронизирует UI', async () => {

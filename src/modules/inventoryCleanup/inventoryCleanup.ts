@@ -5,6 +5,7 @@ import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDe
 // legacy список SVP/CUI участвует только в favoritesMigration. inventoryCleanup
 // здесь использует список только как сигнал «миграция ещё не сделана».
 import { parseInventoryCache } from './inventoryParser';
+import type { IDeletionEntry } from './cleanupCalculator';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
 import { loadCleanupSettings } from './cleanupSettings';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
@@ -125,6 +126,7 @@ async function runCleanupImpl(): Promise<void> {
   );
 
   const appliedMaxRemainingByGuid = new Map<string, number>();
+  const confirmedDeletions: IDeletionEntry[] = [];
   activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
 
   try {
@@ -137,6 +139,7 @@ async function runCleanupImpl(): Promise<void> {
      */
     await deleteInventoryItems(deletions, {
       onGroupDeleted: (deletedGroup, total) => {
+        confirmedDeletions.push(...deletedGroup);
         updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         if (total >= 0) {
           updateDomInventoryCount(total);
@@ -156,7 +159,15 @@ async function runCleanupImpl(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
-    showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    if (confirmedDeletions.length > 0) {
+      const confirmedAmount = confirmedDeletions.reduce((sum, entry) => sum + entry.amount, 0);
+      const confirmedSummary = formatDeletionSummary(confirmedDeletions);
+      showToast(`Частичная очистка (${confirmedAmount}): ${confirmedSummary}. Ошибка: ${message}`, {
+        type: 'error',
+      });
+    } else {
+      showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    }
   } finally {
     activeCleanupMaxRemainingByGuid = null;
   }

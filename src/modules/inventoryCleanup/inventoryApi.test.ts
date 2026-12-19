@@ -464,7 +464,7 @@ describe('deleteInventoryItems', () => {
     expect(events).toEqual(['fetch:1', 'callback:1:95', 'fetch:2', 'callback:3:90']);
   });
 
-  test('calls onGroupDeleted only for succeeded group when next group fails with HTTP 429', async () => {
+  test('calls onGroupDeleted only for succeeded group and stops before remaining groups on HTTP 429', async () => {
     localStorage.setItem(
       'inventory-cache',
       JSON.stringify([{ g: 'r1', t: 3, l: 'p1', a: 5, f: 0 }]),
@@ -482,6 +482,7 @@ describe('deleteInventoryItems', () => {
     });
 
     const coreEntry: IDeletionEntry = { guid: 'c1', type: 1, level: 5, amount: 3 };
+    const catalyserEntry: IDeletionEntry = { guid: 'k1', type: 2, level: 3, amount: 2 };
     const referenceEntry: IDeletionEntry = {
       guid: 'r1',
       type: 3,
@@ -492,9 +493,10 @@ describe('deleteInventoryItems', () => {
     const onGroupDeleted = jest.fn();
 
     await expect(
-      deleteInventoryItems([coreEntry, referenceEntry], { onGroupDeleted }),
+      deleteInventoryItems([coreEntry, catalyserEntry, referenceEntry], { onGroupDeleted }),
     ).rejects.toThrow('HTTP 429');
 
+    expect(mockFetch).toHaveBeenCalledTimes(2);
     expect(onGroupDeleted).toHaveBeenCalledTimes(1);
     expect(onGroupDeleted).toHaveBeenCalledWith([coreEntry], 2500);
   });
