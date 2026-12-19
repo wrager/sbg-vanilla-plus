@@ -14,7 +14,7 @@ export interface IDeleteResult {
   total: number | null;
 }
 
-export interface IDeleteInventoryOptions {
+interface IDeleteInventoryOptions {
   onGroupDeleted?: (deletedGroup: readonly IDeletionEntry[], total: number) => void;
 }
 
