@@ -72,10 +72,10 @@ function extractMethod(init: RequestInit | undefined): string {
 
 function scheduleRefsSync(targetGuid: string, generation: number): void {
   /*
-   * Переносим sync в следующую макротаску: игра обновляет inventory-cache в
-   * микротаске после `await response.json()` внутри doDiscovery. Нельзя
-   * перехватывать localStorage.setItem из-за конфликта с inventoryCleanup,
-   * который восстанавливает оригинальный setItem на disable().
+   * Переносим sync в следующую макротаску: между чтением тела ответа и записью
+   * inventory-cache в игре проходит цепочка микротасок apiSend -> doDiscovery.
+   * Перехватывать localStorage.setItem нельзя из-за конфликта с inventoryCleanup,
+   * который восстанавливает сохранённый setItem на disable().
    */
   const timerId = setTimeout(() => {
     pendingTimers.delete(timerId);
@@ -117,9 +117,9 @@ async function handleDiscoverResponse(
 }
 
 /**
- * Ставит monkey-patch на window.fetch один раз за жизнь страницы. Для POST
- * /api/discover дожидается чтения клона тела ответа и запускает синхронизацию
- * счётчика ключей в следующей макротаске.
+ * Ставит перехватчик window.fetch один раз за жизнь страницы: полное снятие на
+ * disable выкинуло бы из цепочки обёртки других модулей, установленные позже.
+ * Переключение активности идёт через discoverHookEnabled.
  */
 export function installDiscoverFetchHook(): void {
   if (discoverFetchInstalled) return;

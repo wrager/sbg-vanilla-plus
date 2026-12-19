@@ -39,7 +39,7 @@
 
 ### Ожидание тела ответа вместо фиксированной задержки
 
-Игра в `doDiscovery` (`refs/game/script.js:828-855`) обновляет `localStorage['inventory-cache']` в микротаске сразу после `await response.json()`. Перехватчик дожидается `await cloned.json()`, отсекает невалидный JSON, не-объектное тело и ответы с truthy полем `error`, и планирует `syncRefsCountForPoints([guid])` через `setTimeout(..., 0)`. Следующая макротаска гарантированно выполняется после того, как микротаска `doDiscovery` записала свежий кэш, независимо от времени доставки тела ответа по сети. Если у ответа отсутствует метод `clone`, синхронизация сразу ставится в `setTimeout(..., 0)`.
+Игра в `doDiscovery` (`refs/game/script.js:828-855`) обновляет `localStorage['inventory-cache']` в цепочке микротасок `apiSend` -> `doDiscovery` после чтения `response.json()`. Перехватчик дожидается `await cloned.json()`, отсекает невалидный JSON, не-объектное тело и ответы с truthy полем `error`, и планирует `syncRefsCountForPoints([guid])` через `setTimeout(..., 0)`. Следующая макротаска гарантированно выполняется после того, как вся цепочка микротасок `doDiscovery` записала свежий кэш, независимо от времени доставки тела ответа по сети. Если у ответа отсутствует метод `clone`, синхронизация сразу ставится в `setTimeout(..., 0)`.
 
 Для путей удаления (cleanup, refsOnMap) ожидание не требуется: наш код сам обновляет кэш через `updateInventoryCache(deletions)` синхронно после успешного `await deleteInventoryItems`, и затем сразу вызывает sync.
 

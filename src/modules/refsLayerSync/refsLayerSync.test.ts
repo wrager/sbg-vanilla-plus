@@ -24,7 +24,6 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 
 interface IDeferredBody {
   response: Response;
-  cloned: Response;
   resolve: (value: unknown) => void;
 }
 
@@ -35,10 +34,10 @@ function makeDeferredBodyResponse(): IDeferredBody {
   });
   const response = makeJsonResponse({});
   const cloned = makeJsonResponse({});
-  jest.spyOn(response, 'json').mockReturnValue(bodyPromise);
-  jest.spyOn(cloned, 'json').mockReturnValue(bodyPromise);
+  jest.spyOn(response, 'json').mockImplementation(() => bodyPromise.then((value) => value));
+  jest.spyOn(cloned, 'json').mockImplementation(() => bodyPromise.then((value) => value));
   jest.spyOn(response, 'clone').mockReturnValue(cloned);
-  return { response, cloned, resolve: resolveBody };
+  return { response, resolve: resolveBody };
 }
 
 describe('refsLayerSync', () => {
@@ -88,6 +87,7 @@ describe('refsLayerSync', () => {
     // Игра должна по-прежнему суметь прочитать исходное тело ответа.
     await expect(firstResponse.json()).resolves.toEqual({ loot: [] });
     await flushMicrotasks();
+    expect(mockSync).not.toHaveBeenCalled();
     jest.advanceTimersByTime(0);
     await flushMicrotasks();
 
@@ -117,14 +117,31 @@ describe('refsLayerSync', () => {
     installDiscoverFetchHook();
     void refsLayerSync.enable();
 
-    const response = await window.fetch('/api/discover', {
+    const fetchPromise = window.fetch('/api/discover', {
       method: 'post',
       body: JSON.stringify({ position: [0, 0], guid: 'point-a', wish: 0 }),
     });
-    // Имитация doDiscovery игры: обновление кэша в микротаске после await response.json().
-    void response.json().then(() => {
-      localStorage.setItem('inventory-cache', 'updated');
-    });
+    /*
+     * Имитация цепочки apiSend -> doDiscovery (refs/game/script.js:4445-4479, 833-848):
+     * fetch(...).catch(...) -> await request.json() внутри new Promise -> .catch(...)
+     * в doDiscovery -> запись inventory-cache через несколько микротасок после cloned.json().
+     */
+    const gameDoDiscovery = new Promise<{ response: unknown }>((resolve) => {
+      void fetchPromise
+        .catch(() => undefined)
+        .then((request) => {
+          if (!request) return;
+          void request.json().then((parsed) => {
+            resolve({ response: parsed });
+          });
+        });
+    })
+      .catch(() => ({ response: null }))
+      .then(({ response }) => {
+        if (response) {
+          localStorage.setItem('inventory-cache', 'updated');
+        }
+      });
 
     await flushMicrotasks();
     jest.advanceTimersByTime(100);
@@ -135,9 +152,11 @@ describe('refsLayerSync', () => {
     await flushMicrotasks();
     expect(mockSync).not.toHaveBeenCalled();
 
-    // На t = 500ms тело ответа завершается, игра обновляет кэш, а sync уходит в макротаску.
+    // На t = 500ms тело ответа завершается, игра обновляет кэш, а sync ждёт макротаску.
     jest.advanceTimersByTime(100);
     await flushMicrotasks();
+    await gameDoDiscovery;
+    expect(mockSync).not.toHaveBeenCalled();
     jest.advanceTimersByTime(0);
     await flushMicrotasks();
 
