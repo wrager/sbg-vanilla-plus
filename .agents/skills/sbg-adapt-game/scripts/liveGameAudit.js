@@ -348,17 +348,27 @@
   }
 
   function auditSvpRuntime() {
+    const hashMatch = /[#&]svp-disabled=([01])(?:$|&)/.exec(location.hash);
     let killswitchActive;
-    try {
-      // Игра убирает хеш из адреса после запуска.
-      killswitchActive = sessionStorage.getItem('svp_disabled') === '1';
-    } catch {
-      killswitchActive = null;
+    if (hashMatch) {
+      killswitchActive = hashMatch[1] === '1';
+    } else {
+      try {
+        // Игра может очистить location.hash после старта, тогда признак остается только в sessionStorage.
+        killswitchActive = sessionStorage.getItem('svp_disabled') === '1';
+      } catch {
+        killswitchActive = null;
+      }
     }
+    const svpDomPresent = document.querySelector('[id^="svp-"]') !== null;
+    const settingsEntryPresent = document.getElementById('svp-game-settings-entry') !== null;
+    const windowShowInfo = typeof window.showInfo;
     return {
+      svpActive: svpDomPresent || windowShowInfo === 'function',
       killswitchActive,
-      settingsEntryPresent: document.getElementById('svp-game-settings-entry') !== null,
-      windowShowInfo: typeof window.showInfo,
+      svpDomPresent,
+      settingsEntryPresent,
+      windowShowInfo,
     };
   }
 

@@ -15,6 +15,7 @@ const AUDIT = new Script(
 );
 
 interface IAuditPage {
+  hash?: string;
   resources?: string[];
   readSession?: (key: string) => string | null;
   showInfo?: () => void;
@@ -27,10 +28,15 @@ function runAudit(items: unknown[], page: IAuditPage = {}) {
     return null;
   });
   const log = jest.fn();
+  const pageLocation = {
+    href: `${location.origin}/app/${page.hash ?? ''}`,
+    origin: location.origin,
+    hash: page.hash ?? '',
+  };
   const report: unknown = AUDIT.runInNewContext({
     window: { showInfo: page.showInfo },
     document,
-    location,
+    location: pageLocation,
     URL,
     performance: {
       getEntriesByType: (type: string) =>
@@ -71,7 +77,9 @@ describe('liveGameAudit', () => {
         observedGameResources: ['script@0.7.2.9f2ad60b06.js'],
       },
       svpRuntime: {
+        svpActive: false,
         killswitchActive: true,
+        svpDomPresent: false,
         settingsEntryPresent: false,
         windowShowInfo: 'undefined',
       },
@@ -95,7 +103,9 @@ describe('liveGameAudit', () => {
     expect(report).toMatchObject({
       versionAndAssets: { inventoryFetchedInSession: false },
       svpRuntime: {
+        svpActive: true,
         killswitchActive: false,
+        svpDomPresent: true,
         settingsEntryPresent: true,
         windowShowInfo: 'function',
       },
@@ -113,7 +123,46 @@ describe('liveGameAudit', () => {
     expect(report).toMatchObject({ svpRuntime: { killswitchActive: null } });
   });
 
+  it('treats a clean browser without SVP installed as svpActive=false even when killswitchActive=false', () => {
+    const { report } = runAudit([]);
+    expect(report).toMatchObject({
+      svpRuntime: {
+        svpActive: false,
+        killswitchActive: false,
+        svpDomPresent: false,
+        settingsEntryPresent: false,
+        windowShowInfo: 'undefined',
+      },
+    });
+
+    const withHash = runAudit([], { hash: '#svp-disabled=1' });
+    expect(withHash.report).toMatchObject({
+      svpRuntime: {
+        svpActive: false,
+        killswitchActive: true,
+        svpDomPresent: false,
+      },
+    });
+  });
+
+  it('detects active SVP via injected svp-* styles even when settings entry and showInfo anchors broke', () => {
+    const style = document.createElement('style');
+    style.id = 'svp-loading-screen-flavor';
+    document.head.appendChild(style);
+
+    const { report } = runAudit([]);
+    expect(report).toMatchObject({
+      svpRuntime: {
+        svpActive: true,
+        svpDomPresent: true,
+        settingsEntryPresent: false,
+        windowShowInfo: 'undefined',
+      },
+    });
+  });
+
   afterEach(() => {
+    document.head.replaceChildren();
     document.body.replaceChildren();
   });
 
