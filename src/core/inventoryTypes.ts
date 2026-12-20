@@ -97,7 +97,8 @@ export function isInventoryReference(value: unknown): value is IInventoryReferen
     typeof value.g !== 'string' ||
     value.t !== ITEM_TYPE_REFERENCE ||
     typeof value.l !== 'string' ||
-    typeof value.a !== 'number'
+    typeof value.a !== 'number' ||
+    !Number.isFinite(value.a)
   ) {
     return false;
   }

@@ -9,6 +9,7 @@ import {
   SBG_COMPATIBLE_VERSIONS,
   setDetectedVersionForTest,
 } from '../../core/gameVersion';
+import * as toastModule from '../../core/toast';
 import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -947,67 +948,76 @@ describe('refsOnMap lock protection', () => {
       const confirmDeletion = jest.fn(() => true);
       window.confirm = confirmDeletion;
       const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
 
-      trash.click();
-      await flushAsync();
-
-      expect(confirmDeletion).not.toHaveBeenCalled();
-      expect(fetchRequests).not.toHaveBeenCalled();
-      expect(document.querySelector('.svp-toast')?.textContent).toBe(expectedMessage);
-      expect(localStorage.getItem('inventory-cache')).toBe(cache);
-
-      if (version === null) {
-        setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+      try {
         trash.click();
         await flushAsync();
-        expect(fetchRequests).toHaveBeenCalledWith(
-          '/api/inventory',
-          expect.objectContaining({ method: 'DELETE' }),
-        );
+
+        expect(confirmDeletion).not.toHaveBeenCalled();
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(showToastSpy).toHaveBeenCalledWith(expectedMessage, { type: 'error' });
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+
+        if (version === null) {
+          setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+          trash.click();
+          await flushAsync();
+          expect(fetchRequests).toHaveBeenCalledWith(
+            '/api/inventory',
+            expect.objectContaining({ method: 'DELETE' }),
+          );
+        }
+      } finally {
+        showToastSpy.mockRestore();
       }
     },
   );
 
-  test.each([4, 5, 'lock', { locked: true }])(
-    'неизвестный флаг %p блокирует удаление ключей с карты',
+  test.each([4, 6, 'lock', { locked: true }])(
+    'неизвестный флаг %p блокирует удаление ключей с карты и сохраняет иконку известных битов',
     async (flag) => {
-      const cache = JSON.stringify([openKeys, { ...openKeys, g: 'ref-unknown', f: flag }]);
+      const cache = JSON.stringify([openKeys, { ...otherKeys, g: 'ref-unknown', f: flag }]);
       const features = await openMapWithKeys(cache);
-      if (typeof flag === 'number') {
+      if (flag === 6) {
         const unknownReference = features.find((feature) => feature.getId() === 'ref-unknown');
         expect(unknownReference).toBeDefined();
-        expect(unknownReference?.get?.('isLocked')).toBe(false);
+        expect(unknownReference?.get?.('isLocked')).toBe(true);
         expect(unknownReference?.get?.('isFavorited')).toBe(false);
       }
       const trash = selectKeyFeature(features[0]);
       const confirmDeletion = jest.fn(() => true);
       window.confirm = confirmDeletion;
       const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
 
-      trash.click();
-      await flushAsync();
+      try {
+        trash.click();
+        await flushAsync();
 
-      expect(confirmDeletion).not.toHaveBeenCalled();
-      expect(fetchRequests).not.toHaveBeenCalled();
-      expect(localStorage.getItem('inventory-cache')).toBe(cache);
-      expect(document.querySelector('.svp-toast')?.textContent).toBe(
-        'Key deletion disabled: could not verify lock and favorite protection.',
-      );
+        expect(confirmDeletion).not.toHaveBeenCalled();
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Key deletion disabled: could not verify lock and favorite protection.',
+          { type: 'error' },
+        );
+      } finally {
+        showToastSpy.mockRestore();
+      }
     },
   );
 
-  test.each(['schema', 'version', 'missing selected keys', 'selected key moved to another point'])(
+  test.each(['schema', 'version', 'selected key moved to another point'])(
     'просмотр на карте повторяет проверку %s после подтверждения',
     async (change) => {
       const initialCache = JSON.stringify([openKeys, otherKeys]);
       const freshCache =
         change === 'schema'
           ? JSON.stringify([openKeys, { ...otherKeys, f: { locked: true } }])
-          : change === 'missing selected keys'
-            ? JSON.stringify([otherKeys])
-            : change === 'selected key moved to another point'
-              ? JSON.stringify([{ ...openKeys, l: 'other-point' }, otherKeys])
-              : initialCache;
+          : change === 'selected key moved to another point'
+            ? JSON.stringify([{ ...openKeys, l: 'other-point' }, otherKeys])
+            : initialCache;
       const [openFeature] = await openMapWithKeys(initialCache);
       const trash = selectKeyFeature(openFeature);
       const confirmDeletion = jest.fn(() => {
@@ -1017,20 +1027,72 @@ describe('refsOnMap lock protection', () => {
       });
       window.confirm = confirmDeletion;
       const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
 
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(confirmDeletion).toHaveBeenCalledTimes(1);
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
+        const expectedMessage =
+          change === 'version'
+            ? 'Key deletion disabled: game version 99.0.0 is not supported.'
+            : 'Key deletion disabled: could not verify lock and favorite protection.';
+        expect(showToastSpy).toHaveBeenCalledWith(expectedMessage, { type: 'error' });
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test('исчезновение всех выбранных стопок во время confirm показывает нейтральный тост без ложной ошибки защиты', async () => {
+    const initialCache = JSON.stringify([openKeys, otherKeys]);
+    const [openFeature] = await openMapWithKeys(initialCache);
+    const trash = selectKeyFeature(openFeature);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', JSON.stringify([otherKeys]));
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+    const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+    try {
       trash.click();
       await flushAsync();
 
-      expect(confirmDeletion).toHaveBeenCalledTimes(1);
       expect(fetchRequests).not.toHaveBeenCalled();
-      expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
-      const expectedMessage =
-        change === 'version'
-          ? 'Key deletion disabled: game version 99.0.0 is not supported.'
-          : 'Key deletion disabled: could not verify lock and favorite protection.';
-      expect(document.querySelector('.svp-toast')?.textContent).toBe(expectedMessage);
-    },
-  );
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Selected keys are no longer in inventory.');
+    } finally {
+      showToastSpy.mockRestore();
+    }
+  });
+
+  test('исчезновение одной из выбранных стопок во время confirm не отменяет удаление второй точки', async () => {
+    const initialCache = JSON.stringify([openKeys, otherKeys]);
+    const features = await openMapWithKeys(initialCache);
+    selectKeyFeature(features[0]);
+    const trash = selectKeyFeature(features[1]);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', JSON.stringify([otherKeys]));
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+
+    trash.click();
+    await flushAsync();
+
+    const deleteCalls = fetchRequests.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+    expect(deleteCalls).toHaveLength(1);
+    const [, init] = deleteCalls[0];
+    if (typeof init?.body !== 'string') throw new Error('expected string request body');
+    expect(JSON.parse(init.body)).toEqual({
+      selection: { 'ref-2': 4 },
+      tab: 3,
+    });
+  });
 
   test('clicking trash with all-locked selection toasts and skips delete', async () => {
     setInventoryCacheWithLocks();
@@ -1132,6 +1194,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1184,6 +1247,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1258,6 +1322,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
@@ -1271,7 +1336,7 @@ describe('refsOnMap lock protection', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining('refsOnMap'),
-      expect.stringContaining('Unrecognized'),
+      expect.stringContaining('missing inventory count'),
     );
     // inventory-cache не тронут: ref-1 остался с amount=4.
     const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as Array<{
@@ -1324,6 +1389,7 @@ describe('refsOnMap lock protection', () => {
     // Развязываем pending await fetch, чтобы handleDeleteClick дошёл до
     // finally и не лип в event loop между тестами.
     resolveResponse({
+      ok: true,
       json: () => Promise.resolve({ count: { total: 90 } }),
     } as unknown as Response);
     await flushAsync();
@@ -1461,6 +1527,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 96 } }),
       } as unknown as Response),
     );
@@ -1522,6 +1589,7 @@ describe('refsOnMap lock protection', () => {
     });
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1653,6 +1721,7 @@ describe('refsOnMap lock protection', () => {
         return firstResponse;
       }
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1669,6 +1738,7 @@ describe('refsOnMap lock protection', () => {
 
     if (releaseFirst === undefined) throw new Error('releaseFirst not wired');
     releaseFirst({
+      ok: true,
       json: () => Promise.resolve({ count: { total: 90 } }),
     } as unknown as Response);
     await Promise.resolve();
@@ -1719,6 +1789,7 @@ describe('refsOnMap lock protection', () => {
     });
     const fetchSpy = jest.fn(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response),
     );

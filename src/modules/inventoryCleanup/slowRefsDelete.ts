@@ -4,16 +4,18 @@ import {
 } from '../../core/refsDeletionMigrationGate';
 import { t } from '../../core/l10n';
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
-import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
   readInventoryCache,
 } from '../../core/inventoryCache';
 import {
+  getKeyDeletionBlockedMessage,
   getKeyDeletionProtectionBlockedMessage,
   getKeyDeletionVersionBlockedMessage,
-} from '../../core/inventoryDeletionMessages';
+  InventoryDeletionBlockedError,
+} from '../../core/inventoryDeletion';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
@@ -22,7 +24,6 @@ import type { IDeletionEntry } from './cleanupCalculator';
 import { loadCleanupSettings } from './cleanupSettings';
 import {
   deleteInventoryItems,
-  InventoryDeletionBlockedError,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -230,7 +231,7 @@ function showKeyDeletionUnavailable(): void {
 
 async function runSlowDelete(): Promise<void> {
   if (slowDeleteInFlight) return;
-  if (!isSbgVersionSupportedForInventoryDeletion()) {
+  if (!isSbgVersionVerified()) {
     showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
     return;
   }
@@ -326,7 +327,7 @@ async function runSlowDelete(): Promise<void> {
       return;
     }
 
-    if (!isSbgVersionSupportedForInventoryDeletion()) {
+    if (!isSbgVersionVerified()) {
       progress.close();
       showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
       return;
@@ -340,8 +341,19 @@ async function runSlowDelete(): Promise<void> {
 
     progress.setStatus(t({ en: 'Calculating deletions…', ru: 'Расчёт удаления…' }));
 
+    /*
+     * Пересобираем стопки из свежего кэша только по опрошенным точкам: пока шли
+     * запросы /api/point, часть стопок могла исчезнуть или уменьшиться, а новые
+     * неопрошенные точки нельзя классифицировать как несоюзные по отсутствию в teams.
+     */
+    const queriedPointGuids = new Set(uniquePointGuids);
+    const freshQueriedRefs: IRefByGuid[] = freshCache
+      .filter(isInventoryReference)
+      .filter((ref) => ref.a > 0 && queriedPointGuids.has(ref.l))
+      .map((ref) => ({ itemGuid: ref.g, pointGuid: ref.l, amount: ref.a }));
+
     const deletions = calculateSlowDeletions(
-      deletableRefs,
+      freshQueriedRefs,
       teams,
       playerTeam,
       referencesAlliedLimit,
@@ -432,11 +444,7 @@ async function runSlowDelete(): Promise<void> {
     } catch (error) {
       progress.close();
       if (error instanceof InventoryDeletionBlockedError) {
-        showSlowErrorToast(
-          error.reason === 'version'
-            ? getKeyDeletionVersionBlockedMessage()
-            : getKeyDeletionProtectionBlockedMessage(),
-        );
+        showSlowErrorToast(getKeyDeletionBlockedMessage(error.reason));
         return;
       }
       const message =

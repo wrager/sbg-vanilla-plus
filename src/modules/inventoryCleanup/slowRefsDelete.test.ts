@@ -786,22 +786,29 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
   );
 
   test.each([4, 'lock', { locked: true }])(
-    'режим «Медленно» блокирует удаление при неизвестном флаге %p',
+    'режим "Медленно" блокирует удаление при неизвестном флаге %p',
     async (flag) => {
       const cache = JSON.stringify([openKeys, { ...openKeys, g: 'r2', f: flag }]);
       const button = await prepareSlowDeletion(cache);
       const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
       mockSlowDeletionRequests();
 
-      button.click();
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      try {
+        button.click();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-      expect(confirmSpy).not.toHaveBeenCalled();
-      expect(mockFetchFunction).not.toHaveBeenCalled();
-      expect(localStorage.getItem('inventory-cache')).toBe(cache);
-      expect(document.querySelector('.svp-toast')?.textContent).toBe(
-        'Key deletion disabled: could not verify lock and favorite protection.',
-      );
+        expect(confirmSpy).not.toHaveBeenCalled();
+        expect(mockFetchFunction).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+        expect(showToast).toHaveBeenCalledWith(
+          'Key deletion disabled: could not verify lock and favorite protection.',
+          { duration: 5000, type: 'error' },
+        );
+      } finally {
+        showToast.mockRestore();
+        confirmSpy.mockRestore();
+      }
     },
   );
 
@@ -858,6 +865,37 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
       duration: 5000,
       type: 'error',
     });
+  });
+
+  test('исчезновение одной стопки и уменьшение другой во время запроса команд не срывают очистку оставшихся ключей', async () => {
+    const firstOpen = { g: 'r1', t: 3, l: 'point-1', a: 8, f: null };
+    const secondOpen = { g: 'r2', t: 3, l: 'point-2', a: 8, f: null };
+    const button = await prepareSlowDeletion(JSON.stringify([firstOpen, secondOpen]));
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+
+    const deletedBodies: string[] = [];
+    let pointCalls = 0;
+    mockFetchFunction.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        if (typeof init.body === 'string') deletedBodies.push(init.body);
+        return Promise.resolve(new Response(JSON.stringify({ count: { total: 99 } })));
+      }
+      pointCalls++;
+      if (pointCalls === 2) {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ ...secondOpen, a: 6 }]));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } })));
+    });
+
+    button.click();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+    expect(deletedBodies).toEqual([JSON.stringify({ selection: { r2: 1 }, tab: 3 })]);
+    expect(showToast).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'error' }),
+    );
   });
 
   test('mix-кэш (часть стопок без f): кнопка кликается, но runSlowDelete отбивается до confirm', async () => {

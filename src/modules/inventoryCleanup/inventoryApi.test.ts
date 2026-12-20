@@ -1,6 +1,15 @@
 import type { IDeletionEntry } from './cleanupCalculator';
-import { deleteInventoryItems, updateInventoryCache, updatePointRefCount } from './inventoryApi';
-import { SBG_COMPATIBLE_VERSIONS, setDetectedVersionForTest } from '../../core/gameVersion';
+import {
+  deleteInventoryItems,
+  InventoryDeletionBlockedError,
+  updateInventoryCache,
+  updatePointRefCount,
+} from './inventoryApi';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 
 const AUTH_TOKEN = 'test-token-123';
 
@@ -17,6 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetDetectedVersionForTest();
   window.fetch = originalFetch;
 });
 
@@ -45,10 +55,10 @@ describe('deleteInventoryItems', () => {
       deleteInventoryItems([
         { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
       ]),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ reason: 'version' });
     await expect(
       deleteInventoryItems([{ guid: 'core', type: 1, level: 1, amount: 1 }]),
-    ).rejects.toThrow();
+    ).rejects.toBeInstanceOf(InventoryDeletionBlockedError);
     expect(mockFetch).not.toHaveBeenCalled();
     expect(localStorage.getItem('inventory-cache')).toBe(cache);
   });
@@ -67,7 +77,7 @@ describe('deleteInventoryItems', () => {
         deleteInventoryItems([
           { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
         ]),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ reason: 'protection' });
       expect(mockFetch).not.toHaveBeenCalled();
       expect(localStorage.getItem('inventory-cache')).toBe(cache);
     },
@@ -87,7 +97,7 @@ describe('deleteInventoryItems', () => {
 
       await expect(
         deleteInventoryItems([{ guid, type: 3, level: null, amount: 5, pointGuid: 'point-c' }]),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ reason: 'protection' });
       expect(mockFetch).not.toHaveBeenCalled();
     },
   );
@@ -112,8 +122,33 @@ describe('deleteInventoryItems', () => {
         { guid: 'core', type: 1, level: 1, amount: 1 },
         { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
       ]),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('пропускает запрос ключей без ошибки, если во время удаления ядер точка получила замочек', async () => {
+    const reference = { g: 'key', t: 3, l: 'point-a', a: 5, f: null };
+    localStorage.setItem('inventory-cache', JSON.stringify([reference]));
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ ...reference, f: 2 }]));
+        return Promise.resolve({ count: { total: 90 } });
+      },
+    });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted },
+    );
+
+    expect(result).toEqual({ total: 90 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
   });
 
   test('sends DELETE request with correct headers and body', async () => {
@@ -295,9 +330,7 @@ describe('deleteInventoryItems', () => {
       JSON.stringify([{ g: 'r-other', t: 3, l: 'p-other', a: 1, f: 0 }]),
     );
     const deletions: IDeletionEntry[] = [{ guid: 'r1', type: 3, level: null, amount: 5 }];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'без pointGuid не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -308,9 +341,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Удаление ключей запрещено: нативная семантика lock/favorite недоступна',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -342,9 +373,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 1, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'нативная семантика lock/favorite недоступна',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -358,9 +387,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -375,9 +402,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -397,9 +422,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r2', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -416,9 +439,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r2', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 

@@ -1714,7 +1714,10 @@ describe('inventoryCleanup module', () => {
       JSON.stringify([{ ...core, a: 2 }, ...changedKeys]),
     );
     expect(invElement.textContent).toBe('2950');
-    expect(showToast.mock.calls).toEqual([[blockedKeysToast, { type: 'error' }]]);
+    expect(showToast.mock.calls).toEqual([
+      ['Очистка (5): Я5 ×5'],
+      [blockedKeysToast, { type: 'error' }],
+    ]);
   });
 
   test('новая версия в ответе удаления ядер отменяет оставшиеся запросы и показывает тост с новой версией', async () => {
@@ -1754,11 +1757,10 @@ describe('inventoryCleanup module', () => {
       JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
     );
     expect(invElement.textContent).toBe('2950');
-    expect(showToast).toHaveBeenCalledTimes(1);
-    expect(showToast).toHaveBeenCalledWith(
-      'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
-      { type: 'error' },
-    );
+    expect(showToast.mock.calls).toEqual([
+      ['Очистка (5): Co5 ×5'],
+      ['Inventory auto-cleanup disabled: game version 99.0.0 is not supported.', { type: 'error' }],
+    ]);
   });
 
   test.each([
@@ -1843,6 +1845,77 @@ describe('inventoryCleanup module', () => {
     expect(showToast.mock.calls).toEqual([
       ['Inventory auto-cleanup disabled: game version 99.0.0 is not supported.', { type: 'error' }],
     ]);
+  });
+
+  test('после стартового таймаута null и восстановления до поддерживаемой версии смена на 99.0.0 показывает новый тост', async () => {
+    setDetectedVersionForTest(null);
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    saveCleanupSettings(settings);
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast.mock.calls).toEqual([
+      ['Inventory auto-cleanup disabled: game version could not be determined.', { type: 'error' }],
+    ]);
+
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+
+    invElement.textContent = '2955';
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+    setDetectedVersionForTest('99.0.0');
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast).toHaveBeenLastCalledWith(
+      'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
+      { type: 'error' },
+    );
+  });
+
+  test('nativeGarbageGuard включается только при подтверждённой версии и снимается при переходе на неподдерживаемую', () => {
+    const fieldset = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Garbage';
+    fieldset.appendChild(legend);
+    const usegrb = document.createElement('input');
+    usegrb.type = 'checkbox';
+    usegrb.setAttribute('data-setting', 'usegrb');
+    fieldset.appendChild(usegrb);
+    document.body.appendChild(fieldset);
+
+    const settingsPostCalls = (): unknown[][] =>
+      (fetchMock.mock.calls as unknown[][]).filter((call) =>
+        String(call[0]).includes('/api/settings'),
+      );
+
+    setDetectedVersionForTest('99.0.0');
+    void inventoryCleanup.enable();
+    expect(settingsPostCalls()).toHaveLength(0);
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).toBeNull();
+    void inventoryCleanup.disable();
+
+    setDetectedVersionForTest(null);
+    void inventoryCleanup.enable();
+    expect(settingsPostCalls()).toHaveLength(0);
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+    expect(settingsPostCalls()).toHaveLength(1);
+    expect(usegrb.hasAttribute('disabled')).toBe(true);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).not.toBeNull();
+
+    setDetectedVersionForTest('99.0.0');
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).toBeNull();
   });
 
   test.each([

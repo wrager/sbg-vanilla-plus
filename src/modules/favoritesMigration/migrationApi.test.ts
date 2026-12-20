@@ -5,6 +5,11 @@ import {
   type IMigrationItem,
   type MigrationFlag,
 } from './migrationApi';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 
 // Мок favoritesStore.getFavoritedGuids — возвращаем заданный Set GUID'ов точек.
 let favoritedGuidsMock: Set<string>;
@@ -29,6 +34,7 @@ let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
   favoritedGuidsMock = new Set<string>();
   lockMigrationDoneMock = false;
   setLockMigrationDoneSpy.mockClear();
@@ -41,13 +47,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetDetectedVersionForTest();
   window.fetch = originalFetch;
   localStorage.clear();
 });
 
-function setInventory(
-  items: { g: string; t: number; l: string; a: number; f?: number | null }[],
-): void {
+function setInventory(items: { g: string; t: number; l: string; a: number; f?: unknown }[]): void {
   localStorage.setItem('inventory-cache', JSON.stringify(items));
 }
 
@@ -136,26 +141,6 @@ describe('buildCandidates', () => {
     expect(lockCandidates.toSend.map((i) => i.itemGuid)).toEqual(['s-null']);
     expect(lockCandidates.alreadyApplied).toBe(1);
   });
-
-  test.each<MigrationFlag>(['favorite', 'locked'])(
-    'неизвестные отметки не считаются применённым флагом %s и не отправляются на перенос',
-    (flag) => {
-      favoritedGuidsMock = new Set(['p-fav']);
-      setInventory([
-        { g: 'unknown-4', t: 3, l: 'p-fav', a: 2, f: 4 },
-        { g: 'unknown-5', t: 3, l: 'p-fav', a: 1, f: 5 },
-        { g: 'unknown-6', t: 3, l: 'p-fav', a: 3, f: 6 },
-        { g: 'unknown-7', t: 3, l: 'p-fav', a: 2, f: 7 },
-        { g: 'legacy', t: 3, l: 'p-fav', a: 1 },
-      ]);
-
-      const candidates = buildCandidates(flag);
-
-      expect(candidates.toSend).toEqual([{ itemGuid: 'legacy', pointGuid: 'p-fav' }]);
-      expect(candidates.alreadyApplied).toBe(0);
-      expect(candidates.withoutKeysGuids).toEqual([]);
-    },
-  );
 });
 
 function items(...guids: string[]): IMigrationItem[] {
@@ -389,6 +374,34 @@ describe('inferAndPersistLockMigrationDone', () => {
 
     expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
   });
+
+  test.each(['lock', { locked: true }])(
+    'нестрогая или объектная отметка %p у второй точки не даёт подтвердить перенос',
+    (flag) => {
+      favoritedGuidsMock = new Set(['p1', 'p2']);
+      setInventory([
+        { g: 'locked', t: 3, l: 'p1', a: 5, f: 2 },
+        { g: 'broken', t: 3, l: 'p2', a: 3, f: flag },
+      ]);
+
+      inferAndPersistLockMigrationDone();
+
+      expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([null, '99.0.0'])(
+    'неподтверждённая версия %p не даёт автоматически завершить миграцию',
+    (version) => {
+      setDetectedVersionForTest(version);
+      favoritedGuidsMock = new Set(['p1']);
+      setInventory([{ g: 'locked', t: 3, l: 'p1', a: 5, f: 2 }]);
+
+      inferAndPersistLockMigrationDone();
+
+      expect(setLockMigrationDoneSpy).not.toHaveBeenCalled();
+    },
+  );
 
   test('legacy-список пуст: флаг не выставляется', () => {
     favoritedGuidsMock = new Set<string>();

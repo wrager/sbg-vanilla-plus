@@ -1,5 +1,5 @@
 import type { IInventoryItem, IInventoryReference } from '../../core/inventoryTypes';
-import { isInventoryReference } from '../../core/inventoryTypes';
+import { isInventoryItem, isInventoryReference } from '../../core/inventoryTypes';
 import {
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
@@ -8,7 +8,6 @@ import type { ICleanupLimits } from './cleanupSettings';
 import type { ILocalizedString } from '../../core/l10n';
 import { t } from '../../core/l10n';
 import { ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
-import { parseInventoryCache } from './inventoryParser';
 
 const TYPE_LABELS: Partial<Record<number, ILocalizedString>> = {
   [ITEM_TYPE_CORE]: { en: 'Co', ru: 'Я' },
@@ -38,7 +37,7 @@ export function calculateDeletions(
   limits: ICleanupLimits,
 ): IDeletionEntry[] {
   const deletions: IDeletionEntry[] = [];
-  const parsedItems = parseInventoryCache(items);
+  const parsedItems = items.filter(isInventoryItem);
 
   const coresByLevel = groupByLevel(parsedItems, ITEM_TYPE_CORE);
   addLevelDeletions(coresByLevel, limits.cores, ITEM_TYPE_CORE, deletions);

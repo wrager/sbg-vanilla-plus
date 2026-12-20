@@ -7,11 +7,12 @@ import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   buildProtectedPointGuids,
-  hasRawReferenceOrMalformedEntry,
   isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
 } from './inventoryCache';
 import { ITEM_TYPE_REFERENCE, ITEM_TYPE_CORE } from './gameConstants';
 import type { IInventoryItem } from './inventoryTypes';
+import { isInventoryReference } from './inventoryTypes';
 
 beforeEach(() => {
   localStorage.clear();
@@ -240,9 +241,25 @@ describe('buildProtectedPointGuids', () => {
     expect(buildProtectedPointGuids([]).size).toBe(0);
   });
 
-  test('ignores entries without f field (0.6.0 compatibility)', () => {
-    const items = [ref('s1', 'p1', 5)];
-    expect(buildProtectedPointGuids(items).size).toBe(0);
+  test('защищает точку fail-closed при отсутствии f или любом значении кроме 0 и null', () => {
+    const items = [
+      ref('s-undef', 'p-undef', 5),
+      { g: 's-4', t: ITEM_TYPE_REFERENCE, l: 'p-4', a: 2, f: 4 },
+      { g: 's-6', t: ITEM_TYPE_REFERENCE, l: 'p-6', a: 2, f: 6 },
+      { g: 's-str', t: ITEM_TYPE_REFERENCE, l: 'p-str', a: 2, f: 'lock' },
+      { g: 's-obj', t: ITEM_TYPE_REFERENCE, l: 'p-obj', a: 2, f: { locked: true } },
+      { g: 's-open', t: ITEM_TYPE_REFERENCE, l: 'p-open', a: 2, f: null },
+    ];
+    expect(buildProtectedPointGuids(items)).toEqual(
+      new Set(['p-undef', 'p-4', 'p-6', 'p-str', 'p-obj']),
+    );
+  });
+
+  test('отклоняет NaN и Infinity в количестве ключей isInventoryReference', () => {
+    expect(isInventoryReference({ g: 's1', t: 3, l: 'p1', a: Number.NaN, f: null })).toBe(false);
+    expect(
+      isInventoryReference({ g: 's2', t: 3, l: 'p1', a: Number.POSITIVE_INFINITY, f: null }),
+    ).toBe(false);
   });
 
   test('lock-flag (bit 1) protects', () => {
@@ -333,13 +350,15 @@ describe('isProtectionFlagSupportAvailable', () => {
     },
   );
 
-  test('неизвестное целое видно при чтении, его биты не считаются отметками', () => {
+  test('неизвестный старший бит сохраняет чтение известных битов lock и favorite, но блокирует удаление', () => {
     const item = { g: 'ref', t: 3, l: 'point-a', a: 2, c: [30, 50], ti: 'Тестовая точка', f: 7 };
     localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify([item]));
 
     expect(readFullInventoryReferences()).toEqual([item]);
-    expect(buildLockedPointGuids([item]).size).toBe(0);
-    expect(buildFavoritedPointGuids([item]).size).toBe(0);
+    expect(buildLockedPointGuids([item])).toEqual(new Set(['point-a']));
+    expect(buildFavoritedPointGuids([item])).toEqual(new Set(['point-a']));
+    expect(buildProtectedPointGuids([item])).toEqual(new Set(['point-a']));
+    expect(isProtectionFlagSupportAvailable([item])).toBe(false);
   });
 
   test('empty ref set: false (no evidence)', () => {
@@ -393,32 +412,87 @@ describe('isProtectionFlagSupportAvailable', () => {
   });
 });
 
-describe('hasRawReferenceOrMalformedEntry', () => {
-  test('возвращает false для пустого массива и валидных не-ключей', () => {
-    expect(hasRawReferenceOrMalformedEntry([])).toBe(false);
+describe('isReferenceProtectionBlocked', () => {
+  test('возвращает false для пустого массива, валидных не-ключей и валидных ключей', () => {
+    expect(isReferenceProtectionBlocked([])).toBe(false);
     expect(
-      hasRawReferenceOrMalformedEntry([
+      isReferenceProtectionBlocked([
         { g: 'c1', t: 1, l: 1, a: 1 },
         { g: 'k1', t: 2, l: 2, a: 1 },
         { g: 'b1', t: 4, l: 0, a: 1 },
+        { g: 's5', t: 5, l: 1, a: 1 },
         { g: 's6', t: 6, l: 1, a: 1 },
+        { g: 's7', t: 7, l: 1, a: 1 },
         { g: 's99', t: 99, l: 1, a: 1 },
+      ]),
+    ).toBe(false);
+    expect(
+      isReferenceProtectionBlocked([
+        { g: 'r1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: null },
+        { g: 'r2', t: ITEM_TYPE_REFERENCE, l: 'p2', a: 2, f: 3 },
       ]),
     ).toBe(false);
   });
 
   test.each([
-    { g: 'r1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: null },
     null,
     'raw',
     [3, 'guid'],
     { g: 'no-type', a: 1 },
-  ])('возвращает true при наличии записи %p', (entry) => {
-    expect(hasRawReferenceOrMalformedEntry([{ g: 'c1', t: 1, l: 1, a: 1 }, entry])).toBe(true);
+    { g: 'str-type', t: '3', a: 1 },
+    { g: 'nan-type', t: Number.NaN, a: 1 },
+    { g: 'missing-f', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1 },
+    { g: 'unknown-int', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: 4 },
+    { g: 'overflow-int', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: 2 ** 32 },
+    { g: 'string-f', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: 'lock' },
+    { g: 'obj-f', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: { locked: true } },
+    { g: 'nan-a', t: ITEM_TYPE_REFERENCE, l: 'p1', a: Number.NaN, f: null },
+  ])('возвращает true при нераспознанной записи %p', (entry) => {
+    expect(isReferenceProtectionBlocked([{ g: 'c1', t: 1, l: 1, a: 1 }, entry])).toBe(true);
+  });
+});
+
+describe('areReferenceStacksDeletable', () => {
+  test('отклоняет пустой список GUID, дубликаты GUID, подмену точки и защищённые точки', () => {
+    const validCache = [
+      { g: 'r-open', t: ITEM_TYPE_REFERENCE, l: 'p-open', a: 4, f: null },
+      { g: 'r-open-2', t: ITEM_TYPE_REFERENCE, l: 'p-locked', a: 3, f: null },
+      { g: 'r-lock', t: ITEM_TYPE_REFERENCE, l: 'p-locked', a: 1, f: 2 },
+    ];
+    expect(areReferenceStacksDeletable(validCache, [])).toBe(false);
+    expect(
+      areReferenceStacksDeletable(validCache, ['r-open'], new Map([['r-open', 'p-other']])),
+    ).toBe(false);
+    expect(
+      areReferenceStacksDeletable(validCache, ['r-lock'], new Map([['r-lock', 'p-locked']])),
+    ).toBe(false);
+    expect(
+      areReferenceStacksDeletable(validCache, ['r-open-2'], new Map([['r-open-2', 'p-locked']])),
+    ).toBe(false);
+    expect(
+      areReferenceStacksDeletable(validCache, ['r-open'], new Map([['r-open', 'p-open']])),
+    ).toBe(true);
+
+    const duplicateGuidCache = [
+      { g: 'dup', t: ITEM_TYPE_REFERENCE, l: 'p-1', a: 1, f: null },
+      { g: 'dup', t: ITEM_TYPE_REFERENCE, l: 'p-1', a: 2, f: null },
+    ];
+    expect(areReferenceStacksDeletable(duplicateGuidCache, ['dup'])).toBe(false);
   });
 });
 
 describe('синтетические снимки форматов inventory-cache', () => {
+  test('на формате 0.6.0 без поля f блокирует удаление ключей и удерживает точки', () => {
+    const legacy060 = [
+      { g: 'core-1', t: 1, l: 1, a: 5 },
+      { g: 'key-1', t: 3, l: 'point-1', a: 2, c: [10, 20], ti: 'Legacy Point' },
+    ];
+    expect(isProtectionFlagSupportAvailable(legacy060)).toBe(false);
+    expect(isReferenceProtectionBlocked(legacy060)).toBe(true);
+    expect([...buildProtectedPointGuids(legacy060)]).toEqual(['point-1']);
+    expect(areReferenceStacksDeletable(legacy060, ['key-1'])).toBe(false);
+  });
+
   test.each([
     {
       version: '0.6.1',
@@ -443,7 +517,12 @@ describe('синтетические снимки форматов inventory-cac
     {
       version: '0.7.2',
       items: [
-        { g: 'other-1', t: 6, l: 1, a: 2 },
+        { g: 'core-5', t: 1, l: 5, a: 12 },
+        { g: 'cat-3', t: 2, l: 3, a: 4 },
+        { g: 'broom-1', t: 4, l: 0, a: 1 },
+        { g: 'eraser-1', t: 5, l: 1, a: 2 },
+        { g: 'special-6', t: 6, l: 1, a: 2 },
+        { g: 'special-7', t: 7, l: 2, a: 1 },
         { g: 'key-1', t: 3, l: 'point-1', a: 4, c: [10, 20], ti: 'Тестовая точка 1', f: null },
         { g: 'key-2', t: 3, l: 'point-2', a: 3, c: [11, 21], ti: 'Тестовая точка 2', f: 3 },
         { g: 'key-3', t: 3, l: 'point-2', a: 2, c: [11, 21], ti: 'Тестовая точка 2', f: null },

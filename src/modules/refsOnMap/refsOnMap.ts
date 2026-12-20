@@ -4,9 +4,8 @@ import { isRecord } from '../../core/isRecord';
 import { t } from '../../core/l10n';
 import { getOlMap } from '../../core/olMap';
 import type { IOlFeature, IOlMap, IOlLayer, IOlMapEvent, IOlVectorSource } from '../../core/olMap';
-import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
-  areReferenceStacksDeletable,
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   isProtectionFlagSupportAvailable,
@@ -15,9 +14,13 @@ import {
   INVENTORY_CACHE_KEY,
 } from '../../core/inventoryCache';
 import {
+  getKeyDeletionBlockedMessage,
   getKeyDeletionProtectionBlockedMessage,
   getKeyDeletionVersionBlockedMessage,
-} from '../../core/inventoryDeletionMessages';
+  InventoryDeletionBlockedError,
+  requestInventoryDelete,
+} from '../../core/inventoryDeletion';
+import type { IInventoryReference } from '../../core/inventoryTypes';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import {
@@ -92,7 +95,6 @@ const STYLE_Z_INDEX_OVERLAY = 4;
 // точка совпадает по цвету с тем, что нативный слой points рисует под
 // нашим, пока мы не знаем команду.
 const NEUTRAL_COLOR = '#666666';
-const INVENTORY_API = '/api/inventory';
 const REFS_TAB_TYPE = 3;
 const INVIEW_URL_PATTERN = /\/api\/inview(\?|$)/;
 
@@ -181,43 +183,6 @@ function maybeToastLegacyMigrationBlock(): boolean {
     { type: 'error' },
   );
   return true;
-}
-
-interface IDeleteApiResponse {
-  count?: { total?: number };
-  error?: string;
-}
-
-function isDeleteApiResponse(value: unknown): value is IDeleteApiResponse {
-  return isRecord(value);
-}
-
-async function deleteRefsFromServer(items: Record<string, number>): Promise<IDeleteApiResponse> {
-  // auth-токен передаётся явно, симметрично с inventoryApi.deleteInventoryItems
-  // и migrationApi.postMark. Раньше fetch шёл без Authorization-заголовка и
-  // полагался на cookie/session, но другие точки удаления уже используют
-  // Bearer-токен; согласованность исключает класс ошибок "сервер сменил
-  // механизм auth, refsOnMap молча перестал удалять".
-  const token = localStorage.getItem('auth');
-  if (!token) {
-    return { error: 'Auth token not found' };
-  }
-  const response = await fetch(INVENTORY_API, {
-    method: 'DELETE',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ selection: items, tab: REFS_TAB_TYPE }),
-  });
-  const json: unknown = await response.json();
-  if (isDeleteApiResponse(json) && (json.count !== undefined || json.error !== undefined)) {
-    return json;
-  }
-  // Ответ не распознан (timeout, proxy, новый формат). Возвращаем явную
-  // ошибку, чтобы handleDeleteClick не выполнил success path над пустым {}
-  // и не удалил локальные стопки, которые сервер мог не тронуть.
-  return { error: 'Unrecognized server response' };
 }
 
 /**
@@ -1575,7 +1540,7 @@ async function handleDeleteClick(): Promise<void> {
   const selected = refsSource.getFeatures().filter(isFeatureSelected);
   if (selected.length === 0) return;
 
-  if (!isSbgVersionSupportedForInventoryDeletion()) {
+  if (!isSbgVersionVerified()) {
     showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
     return;
   }
@@ -1611,9 +1576,10 @@ async function handleDeleteClick(): Promise<void> {
   // до завершения try/finally - сервер получает один DELETE.
   const trashWasDisabled = trashButton?.disabled ?? false;
   if (trashButton) trashButton.disabled = true;
+  let activePlan = plan;
 
   try {
-    if (!isSbgVersionSupportedForInventoryDeletion()) {
+    if (!isSbgVersionVerified()) {
       showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
       return;
     }
@@ -1622,20 +1588,50 @@ async function handleDeleteClick(): Promise<void> {
       showKeyDeletionUnavailable();
       return;
     }
+
+    const freshRefsByGuid = new Map<string, IInventoryReference | 'duplicate'>();
+    for (const item of freshCache) {
+      if (!isInventoryReference(item)) continue;
+      freshRefsByGuid.set(item.g, freshRefsByGuid.has(item.g) ? 'duplicate' : item);
+    }
+
+    const presentSelected: IOlFeature[] = [];
+    for (const feature of selected) {
+      const id = feature.getId();
+      const pointGuid = getPointGuid(feature);
+      if (typeof id !== 'string' || pointGuid === null) continue;
+      const freshRef = freshRefsByGuid.get(id);
+      if (freshRef === 'duplicate' || (freshRef !== undefined && freshRef.l !== pointGuid)) {
+        showKeyDeletionUnavailable();
+        return;
+      }
+      if (freshRef === undefined || freshRef.a <= 0) {
+        refsSource.removeFeature?.(feature);
+        continue;
+      }
+      if (freshRef.a < getAmount(feature)) {
+        feature.set?.('amount', freshRef.a);
+      }
+      presentSelected.push(feature);
+    }
+
+    if (presentSelected.length === 0) {
+      showToast(
+        t({
+          en: 'Selected keys are no longer in inventory.',
+          ru: 'Выбранных ключей больше нет в инвентаре.',
+        }),
+      );
+      return;
+    }
+
     // Удержание однонаправленное: берём fresh classifier и удаляем точки, которые
     // СТАЛИ удержанными за время confirm. Обратный race (lock/favorite сняли,
     // /api/inview принёс свою команду unknown-точке, между confirm и DELETE
     // изменился ownTeamMode) НЕ возвращает точку в payload: пользователь делал
     // confirm в той картине, что эта точка удержана, удалять её без явного
     // подтверждения нельзя.
-    //
-    // Раньше фильтр учитывал только lock/favorite-bucket'ы; точка, ставшая
-    // удержанной через own-team/unknown/keepOne (например, /api/point-hook
-    // принёс команду игрока), оставалась в исходном payload и удалялась мимо
-    // подтверждённой картины. Теперь берём пересечение исходного payload (то,
-    // что пользователь подтверждал) и fresh.payload (актуальные deletable
-    // стопки): любой fresh non-deletable bucket автоматически выпадает.
-    const fresh = classifySelection(selected, freshCache);
+    const fresh = classifySelection(presentSelected, freshCache);
     const originalGuids = new Set<string>();
     for (const feature of payload.keys()) {
       const guid = getPointGuid(feature);
@@ -1659,35 +1655,28 @@ async function handleDeleteClick(): Promise<void> {
       return;
     }
     const freshPlan = buildDeletePlan(filteredPayload);
-    if (
-      !areReferenceStacksDeletable(
-        freshCache,
-        Object.keys(freshPlan.items),
-        freshPlan.pointGuidsByItemGuid,
-      )
-    ) {
-      showKeyDeletionUnavailable();
-      return;
-    }
-    const response = await deleteRefsFromServer(freshPlan.items);
-    if (response.error) {
-      console.error(`[SVP] ${MODULE_ID}: deletion error:`, response.error);
-      showToast(
-        buildPostDeleteToast(0, 0, freshPlan.overallToDelete, freshPlan.pointsInPayload.size),
-        { type: 'error' },
-      );
-      return;
-    }
-    applyDeletionLocally(refsSource, filteredPayload, freshPlan, response.count?.total);
+    activePlan = freshPlan;
+    const result = await requestInventoryDelete({
+      tab: REFS_TAB_TYPE,
+      selection: freshPlan.items,
+      expectedReferencePoints: freshPlan.pointGuidsByItemGuid,
+    });
+    applyDeletionLocally(refsSource, filteredPayload, freshPlan, result.total);
     showToast(
       buildPostDeleteToast(freshPlan.overallToDelete, freshPlan.pointsInPayload.size, 0, 0),
     );
     updateSelectionUi();
   } catch (error) {
-    console.error(`[SVP] ${MODULE_ID}: deletion failed:`, error);
-    showToast(buildPostDeleteToast(0, 0, plan.overallToDelete, plan.pointsInPayload.size), {
-      type: 'error',
-    });
+    if (error instanceof InventoryDeletionBlockedError) {
+      showToast(getKeyDeletionBlockedMessage(error.reason), { type: 'error' });
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[SVP] ${MODULE_ID}: deletion error:`, message);
+    showToast(
+      buildPostDeleteToast(0, 0, activePlan.overallToDelete, activePlan.pointsInPayload.size),
+      { type: 'error' },
+    );
   } finally {
     if (trashButton) trashButton.disabled = trashWasDisabled;
     // updateSelectionUi пересчитает disabled на основе нового selection

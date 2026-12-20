@@ -44,7 +44,7 @@ function buildPointGuidsByFlagMask(items: readonly unknown[], mask: FlagMask): S
   const result = new Set<string>();
   for (const item of items) {
     if (!isInventoryReference(item)) continue;
-    if (!isKnownReferenceProtectionFlag(item.f) || item.f === null) continue;
+    if (typeof item.f !== 'number') continue;
     if ((item.f & mask) === 0) continue;
     result.add(item.l);
   }
@@ -68,39 +68,54 @@ export function buildLockedPointGuids(items: readonly unknown[]): Set<string> {
 }
 
 /**
- * Возвращает GUID'ы точек, удерживаемых от удаления: хотя бы одна стопка ключей
- * помечена флагом lock (бит 1) ИЛИ favorite (бит 0) поля `f`. Семантика
- * пользователю едина: «эту точку я отметил - её ключи не удалять автоочисткой
- * и не удалять через viewer refsOnMap». Lock в SBG 0.6.1 - явный замочек,
- * favorite - звёздочка; оба знака пользователь ставит сам, и оба означают
- * «не трогать».
- *
- * Per-point агрегация та же, что и у `buildLockedPointGuids`: одна
- * стопка с замочком или звёздочкой - вся точка удерживается. Игрок видит точку, не стопку.
+ * Возвращает GUID точек, удерживаемых от удаления ключей.
+ * Работает fail-closed по сырому кэшу: любая запись t=3 со строковым l и полем f,
+ * отличным от 0 и null (включая незнакомые флаги и отсутствие f), защищает точку.
  */
 export function buildProtectedPointGuids(items: readonly unknown[]): Set<string> {
-  return buildPointGuidsByFlagMask(items, 0b11);
+  const result = new Set<string>();
+  for (const item of items) {
+    if (!isRecord(item) || item.t !== ITEM_TYPE_REFERENCE || typeof item.l !== 'string') {
+      continue;
+    }
+    if (item.f !== 0 && item.f !== null) {
+      result.add(item.l);
+    }
+  }
+  return result;
+}
+
+type ReferenceProtectionState = 'supported' | 'empty' | 'blocked';
+
+function inspectReferenceProtection(items: readonly unknown[]): ReferenceProtectionState {
+  let hasReferences = false;
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.t !== 'number' || !Number.isFinite(item.t)) {
+      return 'blocked';
+    }
+    if (item.t !== ITEM_TYPE_REFERENCE) continue;
+    if (!isInventoryReference(item) || !isKnownReferenceProtectionFlag(item.f)) {
+      return 'blocked';
+    }
+    hasReferences = true;
+  }
+  return hasReferences ? 'supported' : 'empty';
 }
 
 /**
- * Принимает сырой кэш. После фильтрации сломанная запись с отметкой может
- * исчезнуть, оставив для той же точки только ключи без отметок.
+ * Проверяет по сырому кэшу, что в инвентаре есть ключи и у всех записей
+ * распознана схема защиты замочком и звёздочкой. Возвращает false при отсутствии ключей.
  */
 export function isProtectionFlagSupportAvailable(items: readonly unknown[]): boolean {
-  let hasReferences = false;
-  for (const item of items) {
-    if (!isRecord(item) || typeof item.t !== 'number') return false;
-    if (item.t !== ITEM_TYPE_REFERENCE) continue;
-    if (!isInventoryReference(item) || !isKnownReferenceProtectionFlag(item.f)) return false;
-    hasReferences = true;
-  }
-  return hasReferences;
+  return inspectReferenceProtection(items) === 'supported';
 }
 
-export function hasRawReferenceOrMalformedEntry(items: readonly unknown[]): boolean {
-  return items.some(
-    (item) => !isRecord(item) || typeof item.t !== 'number' || item.t === ITEM_TYPE_REFERENCE,
-  );
+/**
+ * Возвращает true, если в сыром кэше есть нераспознанная запись или ключ
+ * с неизвестным форматом защиты (в отличие от простого отсутствия ключей).
+ */
+export function isReferenceProtectionBlocked(items: readonly unknown[]): boolean {
+  return inspectReferenceProtection(items) === 'blocked';
 }
 
 export function areReferenceStacksDeletable(

@@ -21,34 +21,42 @@ const VERSION_HEADER = 'x-sbg-version';
 const DEFAULT_DETECTION_TIMEOUT_MS = 5000;
 
 let cachedVersion: string | null | undefined;
-let blockingUnsupportedVersion: string | null = null;
+let unsupportedVersion: string | null = null;
 let detectionWaiters: Array<() => void> = [];
+const versionListeners = new Set<() => void>();
 
 function normalizeVersion(raw: string): string {
-  // Сервер отдаёт форматы `0.6.0` (прод) и `0.6.1-beta` (бета) — для
-  // сравнения с SBG_COMPATIBLE_VERSIONS отрезаем пре-релизный суффикс.
-  return raw.split('-')[0];
+  // Сервер отдаёт форматы `0.6.0` и `0.6.1-beta` - отрезаем пре-релизный суффикс и крайние пробелы.
+  return raw.trim().split('-')[0].trim();
+}
+
+function notifyVersionListeners(): void {
+  for (const listener of [...versionListeners]) {
+    listener();
+  }
 }
 
 function recordCapturedVersion(raw: string): void {
   const version = normalizeVersion(raw);
+  if (version.length === 0) return;
+
   if (cachedVersion !== undefined && cachedVersion !== null) {
-    /*
-     * Первую версию сохраняем для UI. Поздний ответ с поддерживаемой версией
-     * не должен снять блокировку после обнаружения неподдерживаемой.
-     */
-    if (!SBG_COMPATIBLE_VERSIONS.includes(version) && blockingUnsupportedVersion === null) {
-      blockingUnsupportedVersion = version;
+    // Поздний ответ с поддерживаемой версией не должен снимать блокировку после обнаружения несовместимой.
+    if (!SBG_COMPATIBLE_VERSIONS.includes(version) && unsupportedVersion === null) {
+      unsupportedVersion = version;
+      notifyVersionListeners();
     }
     return;
   }
+
   cachedVersion = version;
   if (!SBG_COMPATIBLE_VERSIONS.includes(version)) {
-    blockingUnsupportedVersion = version;
+    unsupportedVersion = version;
   }
   const resolved = detectionWaiters;
   detectionWaiters = [];
   for (const resolve of resolved) resolve();
+  notifyVersionListeners();
 }
 
 function isGameApiUrl(value: string): boolean {
@@ -128,27 +136,36 @@ export function initGameVersionDetection(
 /** Сбрасывает кэш и ожидающих. Только для тестов. */
 export function resetDetectedVersionForTest(): void {
   cachedVersion = undefined;
-  blockingUnsupportedVersion = null;
+  unsupportedVersion = null;
   detectionWaiters = [];
+  versionListeners.clear();
 }
 
 /** Переопределяет кэш напрямую. Только для тестов. */
 export function setDetectedVersionForTest(version: string | null): void {
   cachedVersion = version;
-  blockingUnsupportedVersion =
+  unsupportedVersion =
     version !== null && !SBG_COMPATIBLE_VERSIONS.includes(version) ? version : null;
+  notifyVersionListeners();
 }
 
-export function getInventoryDeletionBlockingVersion(): string | null {
-  return blockingUnsupportedVersion;
+export function getUnsupportedSbgVersion(): string | null {
+  return unsupportedVersion;
 }
 
-export function isSbgVersionSupportedForInventoryDeletion(): boolean {
+export function isSbgVersionVerified(): boolean {
   return (
     typeof cachedVersion === 'string' &&
     SBG_COMPATIBLE_VERSIONS.includes(cachedVersion) &&
-    blockingUnsupportedVersion === null
+    unsupportedVersion === null
   );
+}
+
+export function onSbgVersionChange(listener: () => void): () => void {
+  versionListeners.add(listener);
+  return () => {
+    versionListeners.delete(listener);
+  };
 }
 
 /**

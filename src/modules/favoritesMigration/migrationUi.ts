@@ -1,4 +1,10 @@
-import { readFullInventoryReferences } from '../../core/inventoryCache';
+import { isSbgVersionVerified } from '../../core/gameVersion';
+import {
+  isReferenceProtectionBlocked,
+  readFullInventoryReferences,
+  readInventoryCache,
+} from '../../core/inventoryCache';
+import { getFavoritesMigrationBlockedMessage } from '../../core/inventoryDeletion';
 import { t } from '../../core/l10n';
 import type { ILocalizedString } from '../../core/l10n';
 import { showToast } from '../../core/toast';
@@ -143,11 +149,6 @@ const PARTIAL_ALERT_TEMPLATE: ILocalizedString = {
   ru: 'Помечено {ok} из {total} стопок. {n} не удалось - попробуй запустить миграцию ещё раз через пару минут.\n\nЗатронутые точки: {list}',
 };
 
-const UNKNOWN_MARKS_ALERT: ILocalizedString = {
-  en: 'Some keys were skipped because Vanilla+ does not recognize their marks.',
-  ru: 'Часть ключей пропущена. Vanilla+ не распознаёт их отметки.',
-};
-
 const ALERT_LIST_INLINE_LIMIT = 5;
 const ALERT_LIST_HEAD_LIMIT = 4;
 
@@ -205,12 +206,6 @@ function alertPartial(succeeded: number, total: number, failed: readonly IMigrat
     .replace('{n}', String(remaining))
     .replace('{list}', list);
   alert(message);
-}
-
-function alertUnknownMarks(unknownMarks: readonly IMigrationItem[]): void {
-  const list = formatBriefList(collectFailedPointTitles(unknownMarks));
-  const message = t(UNKNOWN_MARKS_ALERT);
-  alert(list ? `${message}\n\n${list}` : message);
 }
 
 let panel: HTMLElement | null = null;
@@ -551,13 +546,20 @@ function setCloseDisabled(panelElement: HTMLElement, disabled: boolean): void {
 
 async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<void> {
   if (migrationInProgress) return;
+  if (!isSbgVersionVerified()) {
+    showToast(getFavoritesMigrationBlockedMessage('version'), { type: 'error' });
+    return;
+  }
+  if (isReferenceProtectionBlocked(readInventoryCache())) {
+    showToast(getFavoritesMigrationBlockedMessage('protection'), { type: 'error' });
+    return;
+  }
   migrationInProgress = true;
   setActionsDisabled(panelElement, true);
   setCloseDisabled(panelElement, true);
 
   try {
     const candidates = buildCandidates(flag);
-    const hasUnknownMarks = candidates.unknownMarks.length > 0;
 
     if (candidates.toSend.length === 0) {
       // Для locked: если у всех легаси-точек либо стопки уже помечены, либо
@@ -575,7 +577,6 @@ async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<
       // блок снимается только locked-миграцией.
       const lockComplete =
         flag === 'locked' &&
-        !hasUnknownMarks &&
         (candidates.alreadyApplied > 0 || candidates.withoutKeysGuids.length > 0);
       if (lockComplete) {
         setLockMigrationDone();
@@ -584,10 +585,9 @@ async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<
       // знать, что часть избранных осталась без замочка, иначе при сборе
       // ключей таких точек автоочистка их удалит. Toast на
       // мобильном устройстве может пройти незамеченным.
-      if (hasUnknownMarks) alertUnknownMarks(candidates.unknownMarks);
       if (candidates.withoutKeysGuids.length > 0) {
         alertWithoutKeys(candidates.withoutKeysGuids);
-      } else if (!hasUnknownMarks) {
+      } else {
         const message = candidates.alreadyApplied > 0 ? t(ALREADY_APPLIED_TOAST) : t(NO_KEYS_TOAST);
         showToast(message);
       }
@@ -621,7 +621,6 @@ async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<
     });
 
     const isSuccess =
-      !hasUnknownMarks &&
       result.networkFailed.length === 0 &&
       result.toggleStuck.length === 0 &&
       result.succeeded.length === candidates.toSend.length;
@@ -647,21 +646,17 @@ async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<
         alertWithoutKeys(candidates.withoutKeysGuids);
       }
     } else {
-      const total = candidates.toSend.length + candidates.unknownMarks.length;
-      const remaining = total - result.succeeded.length;
+      const remaining = candidates.toSend.length - result.succeeded.length;
       const statusText = t(PARTIAL_STATUS_TEMPLATE)
         .replace('{ok}', String(result.succeeded.length))
-        .replace('{total}', String(total))
+        .replace('{total}', String(candidates.toSend.length))
         .replace('{n}', String(remaining));
       markProgressTerminal(panelElement, 'partial', statusText);
       // Modal alert вместо toast: на мобильном устройстве toast может пройти
       // незамеченным, а partial - сигнал, что миграция не завершена и нужно
       // повторить через пару минут. Список затронутых точек по их title.
       const failedStacks = [...result.networkFailed, ...result.toggleStuck];
-      if (failedStacks.length > 0) {
-        alertPartial(result.succeeded.length, candidates.toSend.length, failedStacks);
-      }
-      if (hasUnknownMarks) alertUnknownMarks(candidates.unknownMarks);
+      alertPartial(result.succeeded.length, candidates.toSend.length, failedStacks);
     }
   } finally {
     migrationInProgress = false;

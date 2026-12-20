@@ -1,15 +1,12 @@
 import {
   buildLockedPointGuids,
+  isProtectionFlagSupportAvailable,
   readInventoryCache,
   readInventoryReferences,
 } from '../../core/inventoryCache';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import type { IInventoryReference } from '../../core/inventoryTypes';
-import {
-  isInventoryReference,
-  isKnownReferenceProtectionFlag,
-  MARK_FLAG_BITS,
-  type MarkFlag,
-} from '../../core/inventoryTypes';
+import { isInventoryReference, MARK_FLAG_BITS, type MarkFlag } from '../../core/inventoryTypes';
 import {
   getFavoritedGuids,
   isLockMigrationDone,
@@ -75,11 +72,6 @@ export interface IMigrationCandidates {
   withoutKeysGuids: string[];
   /** Стопки, которые УЖЕ имеют нужный флаг (предварительный фильтр по item.f). */
   alreadyApplied: number;
-  unknownMarks: IMigrationItem[];
-}
-
-function hasUnknownMark(reference: IInventoryReference): boolean {
-  return reference.f !== undefined && !isKnownReferenceProtectionFlag(reference.f);
 }
 
 /**
@@ -115,19 +107,22 @@ function hasUnknownMark(reference: IInventoryReference): boolean {
  * Когда флаг уже выставлен (или legacy-список пуст) - no-op.
  */
 export function inferAndPersistLockMigrationDone(): void {
-  if (isLockMigrationDone()) return;
+  if (isLockMigrationDone() || !isSbgVersionVerified()) return;
   const legacyGuids = getFavoritedGuids();
   if (legacyGuids.size === 0) return;
   const cache = readInventoryCache();
-  const pointsWithKeys = new Set<string>();
-  for (const item of cache) {
-    if (!isInventoryReference(item) || !legacyGuids.has(item.l) || item.a <= 0) continue;
-    if (hasUnknownMark(item)) return;
-    pointsWithKeys.add(item.l);
-  }
-  if (pointsWithKeys.size === 0) return;
+  if (!isProtectionFlagSupportAvailable(cache)) return;
   const lockedGuids = buildLockedPointGuids(cache);
-  if ([...pointsWithKeys].some((guid) => !lockedGuids.has(guid))) return;
+  let hasMigrationEvidence = false;
+  for (const guid of legacyGuids) {
+    const isLocked = lockedGuids.has(guid);
+    const hasStacks = cache.some(
+      (item) => isInventoryReference(item) && item.l === guid && item.a > 0,
+    );
+    if (!isLocked && hasStacks) return;
+    if (isLocked && hasStacks) hasMigrationEvidence = true;
+  }
+  if (!hasMigrationEvidence) return;
   setLockMigrationDone();
 }
 
@@ -151,18 +146,14 @@ export function buildCandidates(flag: MigrationFlag): IMigrationCandidates {
 
   const bit = MARK_FLAG_BITS[flag];
   const toSend: IMigrationItem[] = [];
-  const unknownMarks: IMigrationItem[] = [];
   let alreadyApplied = 0;
   for (const [pointGuid, stacks] of refsByPoint) {
     for (const stack of stacks) {
-      const item = { itemGuid: stack.g, pointGuid };
-      if (hasUnknownMark(stack)) {
-        unknownMarks.push(item);
-      } else if (typeof stack.f === 'number' && (stack.f & bit) !== 0) {
+      if (typeof stack.f === 'number' && (stack.f & bit) !== 0) {
         alreadyApplied++;
-      } else {
-        toSend.push(item);
+        continue;
       }
+      toSend.push({ itemGuid: stack.g, pointGuid });
     }
   }
 
@@ -171,7 +162,7 @@ export function buildCandidates(flag: MigrationFlag): IMigrationCandidates {
     if (!refsByPoint.has(guid)) withoutKeysGuids.push(guid);
   }
 
-  return { toSend, withoutKeysGuids, alreadyApplied, unknownMarks };
+  return { toSend, withoutKeysGuids, alreadyApplied };
 }
 
 export interface IMigrationProgress {
