@@ -20,7 +20,7 @@
     "dev:watch": "vite build --mode debug --watch",
     "build": "vite build",
     "build:debug": "vite build --mode debug",
-    "test:build": "node --test scripts/buildWorkflow.test.mjs scripts/checkRelease.test.mjs scripts/toolchain.test.mjs scripts/releaseNotes.test.mjs scripts/releaseHeading.test.mjs",
+    "test:build": "node --test scripts/buildWorkflow.test.mjs scripts/checkRelease.test.mjs scripts/toolchain.test.mjs scripts/releaseNotes.test.mjs scripts/releaseHeading.test.mjs scripts/fetchRefs.test.mjs",
     "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
