@@ -305,3 +305,61 @@ test('fetchRefs does not overwrite a complete game_<version> snapshot when a gam
   assert.equal(existsSync(join(refsDir, 'game_0.7.2', 'script.js')), true);
   assert.equal(existsSync(join(refsDir, 'game_0.7.3')), false);
 });
+
+test('fetchRefs recognizes legacy Unicode-arrow manual dump stubs as stubs without false staleness warnings', async (t) => {
+  const workspace = await createTempDir(t);
+  const refsDir = join(workspace, 'refs');
+  const arrow = '\u2192';
+
+  await mkdir(join(refsDir, 'game', 'dom'), { recursive: true });
+  await mkdir(join(refsDir, 'game', 'css'), { recursive: true });
+  await writeFile(join(refsDir, 'game', 'index.html'), buildGameHtml({ version: '0.7.2' }), 'utf8');
+  await writeFile(
+    join(refsDir, 'game', 'dom', 'body.html'),
+    [
+      '<!--',
+      '  Rendered DOM of the game page.',
+      '  How to get:',
+      '  1. Open https://sbg-game.ru/app/ in browser',
+      `  2. Open DevTools ${arrow} Elements`,
+      `  3. Right-click <body> ${arrow} Copy ${arrow} Copy outerHTML`,
+      '  4. Replace this file contents with the result',
+      '-->',
+      '',
+    ].join('\r\n'),
+    'utf8',
+  );
+  await writeFile(
+    join(refsDir, 'game', 'css', 'variables.css'),
+    [
+      '/*',
+      ' * :root CSS custom properties of the game.',
+      ' * Variables are set dynamically via JS, so they cannot be extracted automatically.',
+      ' * How to get:',
+      ' * 1. Open https://sbg-game.ru/app/ in browser',
+      ` * 2. Open DevTools ${arrow} Console`,
+      " * 3. Run: console.log([...document.styleSheets].flatMap(s => { try { return [...s.cssRules] } catch { return [] } }).filter(r => r.selectorText?.startsWith(':root')).map(r => r.cssText).join('\\n'))",
+      ' * 4. Replace this file contents with the result',
+      ' */',
+      '',
+    ].join('\r\n'),
+    'utf8',
+  );
+
+  const result = await fetchRefs({
+    refsDir,
+    primaryRefsDir: null,
+    fetchImpl: createFakeFetch(buildRoutesForVersion({ version: '0.7.3' })),
+    prettifyFile: () => {},
+    beautifyFile: () => {},
+    extractZip: fakeExtractZip,
+    logger: createSilentLogger(),
+  });
+
+  assert.equal(result.failedCount, 0);
+  assert.equal(result.warnings.length, 0);
+  assert.equal(result.gameManifest.manualDumps['dom/body.html'].isStub, true);
+  assert.equal(result.gameManifest.manualDumps['dom/body.html'].stale, false);
+  assert.equal(result.gameManifest.manualDumps['css/variables.css'].isStub, true);
+  assert.equal(result.gameManifest.manualDumps['css/variables.css'].stale, false);
+});

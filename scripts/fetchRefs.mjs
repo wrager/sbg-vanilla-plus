@@ -326,6 +326,11 @@ function extractLoadingScreenVersionFromDom(domText) {
   return match ? match[1] : null;
 }
 
+function normalizeStubComparisonText(text) {
+  // Ранние версии refs:fetch создавали инструкции-заглушки со стрелкой U+2192 вместо "->".
+  return normalizeLineEndings(text).replaceAll(String.fromCharCode(0x2192), '->').trim();
+}
+
 function evaluateManualDump({
   relativePath,
   filePath,
@@ -340,7 +345,8 @@ function evaluateManualDump({
   }
   const normalized = normalizeLineEndings(rawContent);
   const sha256 = sha256Text(normalized);
-  const isStub = normalized.trim() === normalizeLineEndings(stubContent).trim();
+  const isStub =
+    normalizeStubComparisonText(normalized) === normalizeStubComparisonText(stubContent);
   if (isStub) {
     return { isStub: true, sha256, capturedForVersion: null, stale: false };
   }
