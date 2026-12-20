@@ -13,7 +13,11 @@ import { isRecord } from '../../core/isRecord';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
 export interface IDeleteResult {
-  total: number;
+  total: number | null;
+}
+
+interface IDeleteInventoryOptions {
+  onGroupDeleted?: (deletedGroup: readonly IDeletionEntry[], total: number) => void;
 }
 
 /**
@@ -72,6 +76,12 @@ function sumDeletionAmounts(entries: readonly IDeletionEntry[]): Map<string, num
 /** Типы предметов, удаление которых разрешено. Спецпредметы (вёники) защищены. */
 const DELETABLE_TYPES = new Set([ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE]);
 
+let internalCacheWriteDepth = 0;
+
+export function isInternalInventoryCacheWrite(): boolean {
+  return internalCacheWriteDepth > 0;
+}
+
 export class InventoryDeletionBlockedError extends Error {
   constructor(public readonly reason: 'version' | 'marks') {
     super(
@@ -119,9 +129,9 @@ function assertReferenceDeletionAllowed(deletions: readonly IDeletionEntry[]): v
 
 export async function deleteInventoryItems(
   deletions: readonly IDeletionEntry[],
-  onGroupDeleted?: (deletions: readonly IDeletionEntry[], total: number) => void,
+  options?: IDeleteInventoryOptions,
 ): Promise<IDeleteResult> {
-  if (deletions.length === 0) return { total: 0 };
+  if (deletions.length === 0) return { total: null };
   assertInventoryDeletionVersionSupported();
 
   const grouped = groupByType(deletions);
@@ -134,7 +144,7 @@ export async function deleteInventoryItems(
   const references = grouped.get(ITEM_TYPE_REFERENCE);
   if (references) assertReferenceDeletionAllowed(references);
 
-  let lastTotal = 0;
+  let lastTotal: number | null = null;
   for (const [type, entries] of grouped) {
     assertInventoryDeletionVersionSupported();
     // Пока сервер удаляет другие предметы, кэш может получить новые отметки.
@@ -170,7 +180,7 @@ export async function deleteInventoryItems(
     }
 
     lastTotal = total;
-    onGroupDeleted?.(entries, total);
+    options?.onGroupDeleted?.(entries, total);
   }
 
   return { total: lastTotal };
@@ -223,7 +233,10 @@ export function updatePointRefCount(): void {
   refElement.setAttribute('data-has', count > 0 ? '1' : '0');
 }
 
-export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void {
+export function updateInventoryCache(
+  deletions: readonly IDeletionEntry[],
+  appliedMaxRemainingByGuid?: Map<string, number>,
+): void {
   const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
   if (!raw) {
     console.warn('[SVP inventoryCleanup] inventory-cache отсутствует, пропуск обновления');
@@ -243,10 +256,13 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
     return;
   }
 
-  const deletedByType = new Map<number, Map<string, number>>();
+  const deletedByTypeKey = new Map<string, number>();
   for (const [type, entries] of groupByType(deletions)) {
-    deletedByType.set(type, sumDeletionAmounts(entries));
+    for (const [guid, amount] of sumDeletionAmounts(entries)) {
+      deletedByTypeKey.set(`${type}:${guid}`, amount);
+    }
   }
+  const seenDeletedKeys = new Set<string>();
 
   /*
    * Не фильтруем кэш через isInventoryItem: игра добавляет новые типы предметов
@@ -264,16 +280,47 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
       remaining.push(item);
       continue;
     }
-    const deletedAmount = deletedByType.get(item.t)?.get(item.g);
-    if (deletedAmount === undefined) {
-      remaining.push(item);
+    const itemKey = `${item.t}:${item.g}`;
+    const deletedAmount = deletedByTypeKey.get(itemKey);
+    if (deletedAmount !== undefined) {
+      seenDeletedKeys.add(itemKey);
+      const nextAmount = item.a - deletedAmount;
+      appliedMaxRemainingByGuid?.set(itemKey, Math.max(0, nextAmount));
+      if (nextAmount > 0) {
+        remaining.push({ ...item, a: nextAmount });
+      }
       continue;
     }
-    const nextAmount = item.a - deletedAmount;
-    if (nextAmount > 0) {
-      remaining.push({ ...item, a: nextAmount });
+    /*
+     * Параллельные запросы игры (POST /api/marks, POST /api/attack2) переписывают
+     * кэш снимком, прочитанным до await: зажимаем уже удалённые в этом прогоне
+     * guid сверху их остатком без повторного вычитания.
+     */
+    const maxRemaining = appliedMaxRemainingByGuid?.get(itemKey);
+    if (maxRemaining !== undefined) {
+      if (maxRemaining <= 0) {
+        continue;
+      }
+      if (item.a > maxRemaining) {
+        remaining.push({ ...item, a: maxRemaining });
+        continue;
+      }
+    }
+    remaining.push(item);
+  }
+
+  if (appliedMaxRemainingByGuid) {
+    for (const itemKey of deletedByTypeKey.keys()) {
+      if (!seenDeletedKeys.has(itemKey)) {
+        appliedMaxRemainingByGuid.set(itemKey, 0);
+      }
     }
   }
 
-  localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  internalCacheWriteDepth++;
+  try {
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  } finally {
+    internalCacheWriteDepth--;
+  }
 }

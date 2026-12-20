@@ -11,6 +11,7 @@ import {
 } from '../../core/inventoryDeletionMessages';
 import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
 import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDeletionMigrationGate';
+import type { IDeletionEntry } from './cleanupCalculator';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { loadCleanupSettings } from './cleanupSettings';
@@ -19,6 +20,7 @@ import { installNativeGarbageGuard, uninstallNativeGarbageGuard } from './native
 import {
   deleteInventoryItems,
   InventoryDeletionBlockedError,
+  isInternalInventoryCacheWrite,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -38,6 +40,7 @@ const DEBUG_INV_KEY = 'svp_debug_inv';
 let cleanupInProgress = false;
 let versionBlockToastShown = false;
 let protectionBlockToastShown = false;
+let activeCleanupMaxRemainingByGuid: Map<string, number> | null = null;
 let discoverPending = false;
 let discoverToken = 0;
 let discoverPendingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -167,18 +170,33 @@ async function runCleanupImpl(): Promise<void> {
     deletions,
   );
 
+  const appliedMaxRemainingByGuid = new Map<string, number>();
+  const confirmedDeletions: IDeletionEntry[] = [];
+  activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
+
   try {
-    await deleteInventoryItems(deletions, (confirmedDeletions, total) => {
-      updateInventoryCache(confirmedDeletions);
-      const refPointGuids = collectRefPointGuids(confirmedDeletions);
-      if (refPointGuids.length > 0) {
-        void syncRefsCountForPoints(refPointGuids);
-      }
-      if (total > 0) {
-        updateDomInventoryCount(total);
-      }
+    /*
+     * Обновляем кэш и UI по мере удаления каждой группы: при сбое следующего
+     * DELETE уже удалённые предметы не останутся в локальном кэше.
+     */
+    await deleteInventoryItems(deletions, {
+      onGroupDeleted: (deletedGroup, total) => {
+        confirmedDeletions.push(...deletedGroup);
+        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
+        if (total >= 0) {
+          updateDomInventoryCount(total);
+        }
+        const referencePointGuids = collectRefPointGuids(deletedGroup);
+        if (referencePointGuids.length > 0) {
+          updatePointRefCount();
+          /*
+           * После удаления ключей highlight['7'] на feature остаётся устаревшим
+           * (как и после discover - см. refsLayerSync).
+           */
+          void syncRefsCountForPoints(referencePointGuids);
+        }
+      },
     });
-    updatePointRefCount();
     showToast(`Очистка (${totalAmount}): ${summary}`);
   } catch (error) {
     if (error instanceof InventoryDeletionBlockedError) {
@@ -191,7 +209,17 @@ async function runCleanupImpl(): Promise<void> {
     }
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
-    showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    if (confirmedDeletions.length > 0) {
+      const confirmedAmount = confirmedDeletions.reduce((sum, entry) => sum + entry.amount, 0);
+      const confirmedSummary = formatDeletionSummary(confirmedDeletions);
+      showToast(`Частичная очистка (${confirmedAmount}): ${confirmedSummary}. Ошибка: ${message}`, {
+        type: 'error',
+      });
+    } else {
+      showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    }
+  } finally {
+    activeCleanupMaxRemainingByGuid = null;
   }
 }
 
@@ -339,6 +367,7 @@ export function uninstallDiscoverFetchHookForTest(): void {
   discoverFetchInstalled = false;
   discoverHookEnabled = false;
   discoverHookFailureReported = false;
+  activeCleanupMaxRemainingByGuid = null;
   discoverToken++;
   cancelDiscoverPending();
 }
@@ -356,7 +385,10 @@ function installSetItemInterceptor(): void {
 
   const wrapper = function (key: string, value: string): void {
     nativeSetItem.call(localStorage, key, value);
-    if (key === INVENTORY_CACHE_KEY && discoverPending) {
+    // Собственная запись updateInventoryCache не должна гасить ожидание записи игры.
+    if (key === INVENTORY_CACHE_KEY && discoverPending && !isInternalInventoryCacheWrite()) {
+      // Новый лут от параллельного discover может законно увеличить item.a выше прошлого остатка.
+      activeCleanupMaxRemainingByGuid?.clear();
       cancelDiscoverPending();
       /*
        * Запускаем очистку в следующей микротаске, чтобы игра завершила
