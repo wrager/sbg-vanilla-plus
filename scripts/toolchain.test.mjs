@@ -91,6 +91,18 @@ test('strict type-dependent ESLint rules reject unsafe values and floating promi
   assert.equal(valid.warningCount, 0, JSON.stringify(valid.messages));
 });
 
+test('ESLint checks browser scripts in skills and skips their generated copies', async () => {
+  const eslint = new ESLint({ cwd: ROOT });
+  const filePath = '.agents/skills/sbg-adapt-game/scripts/liveGameAudit.js';
+  const [source] = await eslint.lintFiles([filePath]);
+  assert.deepEqual(source.messages, []);
+  const [invalid] = await eslint.lintText('const unused = missingGlobal;', { filePath });
+  const errors = invalid.messages.map(({ ruleId }) => ruleId).sort();
+  assert.deepEqual(errors, ['no-undef', 'no-unused-vars']);
+  const mirror = '.claude/skills/sbg-adapt-game/scripts/liveGameAudit.js';
+  assert.equal(await eslint.isPathIgnored(mirror), true);
+});
+
 test('ts-jest retains mock hoisting, source maps and syntax diagnostics through the compatibility API', () => {
   const [transformerName, options] = jestConfig.transform['^.+\\.tsx?$'];
   assert.equal(transformerName, 'ts-jest');
