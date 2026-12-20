@@ -292,15 +292,17 @@
     return result;
   }
 
-  function extractAssetBasename(rawUrl) {
+  function parseResourceUrl(rawUrl) {
     if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
     try {
-      const parsedUrl = new URL(rawUrl, location.href);
-      const segments = parsedUrl.pathname.split('/').filter(Boolean);
-      return segments.length > 0 ? segments[segments.length - 1] : null;
+      return new URL(rawUrl, location.href);
     } catch {
       return null;
     }
+  }
+
+  function extractAssetBasename(url) {
+    return url?.pathname.split('/').filter(Boolean).at(-1) ?? null;
   }
 
   function auditVersionAndAssets() {
@@ -311,25 +313,25 @@
     const stockMatch = loadingScreenText ? loadingScreenText.match(/Stock\/([\w.-]+)/) : null;
 
     const scriptBasenames = [...document.querySelectorAll('script[src]')]
-      .map((element) => extractAssetBasename(element.getAttribute('src')))
+      .map((element) => extractAssetBasename(parseResourceUrl(element.getAttribute('src'))))
       .filter(Boolean);
     const styleBasenames = [...document.querySelectorAll('link[rel="stylesheet"][href]')]
-      .map((element) => extractAssetBasename(element.getAttribute('href')))
+      .map((element) => extractAssetBasename(parseResourceUrl(element.getAttribute('href'))))
       .filter(Boolean);
 
-    const resourceBasenames =
+    const resources =
       typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
-        ? performance
-            .getEntriesByType('resource')
-            .map((entry) => extractAssetBasename(entry.name))
-            .filter(
-              (name) =>
-                name !== null &&
-                (/^(?:script|intel|style|ol)@/.test(name) ||
-                  /^(?:toastify|i18next)\./.test(name) ||
-                  /\.json$/.test(name)),
-            )
+        ? performance.getEntriesByType('resource').map((entry) => parseResourceUrl(entry.name))
         : [];
+    const resourceBasenames = resources
+      .map(extractAssetBasename)
+      .filter(
+        (name) =>
+          name !== null &&
+          (/^(?:script|intel|style|ol)@/.test(name) ||
+            /^(?:toastify|i18next)\./.test(name) ||
+            /\.json$/.test(name)),
+      );
 
     return {
       loadingScreenText,
@@ -337,8 +339,26 @@
       domScripts: [...new Set(scriptBasenames)],
       domStyles: [...new Set(styleBasenames)],
       observedGameResources: [...new Set(resourceBasenames)],
+      inventoryFetchedInSession: resources.some(
+        (url) => url?.origin === location.origin && url.pathname === '/api/inventory',
+      ),
       xSbgVersionHeaderCheck:
         'Verify x-sbg-version passively in DevTools Network on an already completed /api/self response',
+    };
+  }
+
+  function auditSvpRuntime() {
+    let killswitchActive;
+    try {
+      // Игра убирает хеш из адреса после запуска.
+      killswitchActive = sessionStorage.getItem('svp_disabled') === '1';
+    } catch {
+      killswitchActive = null;
+    }
+    return {
+      killswitchActive,
+      settingsEntryPresent: document.getElementById('svp-game-settings-entry') !== null,
+      windowShowInfo: typeof window.showInfo,
     };
   }
 
@@ -354,7 +374,6 @@
         i18nextT: typeof window.i18next?.t,
         jqueryLocalize: typeof window.$?.fn?.localize,
         hammerEmit: typeof window.Hammer?.Manager?.prototype?.emit,
-        windowShowInfo: typeof window.showInfo,
       },
       storageFollow: followRead.ok
         ? {
@@ -374,6 +393,7 @@
         infoStatTools: document.querySelector('.i-stat__tools') !== null,
         infoRefCounter: document.getElementById('i-ref') !== null,
         selfInventoryCounter: document.getElementById('self-info__inv') !== null,
+        selfInventoryLimit: document.getElementById('self-info__inv-lim') !== null,
         opsButton: document.getElementById('ops') !== null,
         attackMenu: document.getElementById('attack-menu') !== null,
         notifsMenu: document.getElementById('notifs-menu') !== null,
@@ -386,12 +406,13 @@
   }
 
   const report = {
-    auditSchemaVersion: 1,
+    auditSchemaVersion: 2,
     versionAndAssets: auditVersionAndAssets(),
     inventoryCache: auditInventoryCache(),
     settings: auditJsonObjectKey('settings', SAFE_SETTINGS_PREVIEW_KEYS),
     mapConfig: auditJsonObjectKey('map-config', []),
     runtime: auditGlobalsAndDom(),
+    svpRuntime: auditSvpRuntime(),
   };
 
   console.log('[SVP liveGameAudit]', JSON.stringify(report, null, 2));

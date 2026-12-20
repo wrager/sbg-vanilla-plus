@@ -14,7 +14,13 @@ const AUDIT = new Script(
   readFileSync('.agents/skills/sbg-adapt-game/scripts/liveGameAudit.js', 'utf8'),
 );
 
-function runAudit(items: unknown[]) {
+interface IAuditPage {
+  resources?: string[];
+  readSession?: (key: string) => string | null;
+  showInfo?: () => void;
+}
+
+function runAudit(items: unknown[], page: IAuditPage = {}) {
   const getItem = jest.fn((key: string) => {
     if (key === INVENTORY_CACHE_KEY) return JSON.stringify(items);
     if (key === 'auth') return 'secret-token';
@@ -22,10 +28,15 @@ function runAudit(items: unknown[]) {
   });
   const log = jest.fn();
   const report: unknown = AUDIT.runInNewContext({
-    window: {},
+    window: { showInfo: page.showInfo },
     document,
     location,
     URL,
+    performance: {
+      getEntriesByType: (type: string) =>
+        type === 'resource' ? (page.resources?.map((name) => ({ name })) ?? []) : [],
+    },
+    sessionStorage: { getItem: page.readSession ?? (() => null) },
     localStorage: { getItem },
     console: { log },
   });
@@ -43,6 +54,68 @@ describe('liveGameAudit', () => {
     ti: 'private-point-title',
   };
   const core = { g: 'core', t: 1, l: 3, a: 1 };
+
+  it('distinguishes disabled SVP from game globals after the game removes the hash', () => {
+    document.body.innerHTML =
+      '<span id="self-info__inv"></span><span id="self-info__inv-lim"></span>';
+    const { report, log } = runAudit([], {
+      readSession: (key) => (key === 'svp_disabled' ? '1' : null),
+      resources: [
+        `${location.origin}/api/inventory?private-query`,
+        `${location.origin}/app/script@0.7.2.9f2ad60b06.js`,
+      ],
+    });
+    expect(report).toMatchObject({
+      versionAndAssets: {
+        inventoryFetchedInSession: true,
+        observedGameResources: ['script@0.7.2.9f2ad60b06.js'],
+      },
+      svpRuntime: {
+        killswitchActive: true,
+        settingsEntryPresent: false,
+        windowShowInfo: 'undefined',
+      },
+      runtime: { domAnchors: { selfInventoryCounter: true, selfInventoryLimit: true } },
+    });
+    expect(report).not.toHaveProperty('runtime.globals.windowShowInfo');
+    expect(JSON.stringify([report, log.mock.calls])).not.toContain('private-query');
+  });
+
+  it('reports SVP markers without calling showInfo or counting unrelated resources', () => {
+    document.body.innerHTML = '<div id="svp-game-settings-entry"></div>';
+    const showInfo = jest.fn();
+    const { report } = runAudit([], {
+      showInfo,
+      resources: [
+        'https://other.invalid/api/inventory',
+        `${location.origin}/api/inventory/history`,
+        `${location.origin}/api/self?next=/api/inventory`,
+      ],
+    });
+    expect(report).toMatchObject({
+      versionAndAssets: { inventoryFetchedInSession: false },
+      svpRuntime: {
+        killswitchActive: false,
+        settingsEntryPresent: true,
+        windowShowInfo: 'function',
+      },
+      runtime: { domAnchors: { selfInventoryCounter: false, selfInventoryLimit: false } },
+    });
+    expect(showInfo).not.toHaveBeenCalled();
+  });
+
+  it('leaves the SVP switch unknown if session storage is inaccessible', () => {
+    const { report } = runAudit([], {
+      readSession() {
+        throw new Error('Storage disabled');
+      },
+    });
+    expect(report).toMatchObject({ svpRuntime: { killswitchActive: null } });
+  });
+
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
 
   it.each([
     { scenario: 'unmarked key', items: [reference], strict: true },
