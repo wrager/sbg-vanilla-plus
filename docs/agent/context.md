@@ -26,6 +26,7 @@
 - Межмодульная связь только через реестр (`getModuleById`, `isModuleActive`); прямые импорты `src/modules/X -> src/modules/Y` запрещены.
 - Порядок модулей значим: внутри категории ориентируйся на порядок в `bootstrap()` (`src/entry.ts`), категории в UI: `ui -> feature -> map -> utility -> fix`.
 - Для инвентаря используй централизованные сущности: `src/core/inventoryTypes.ts`, `src/core/inventoryCache.ts`, `src/core/gameConstants.ts`.
+- При записи в общие с игрой структуры меняй только целевые записи. Сохраняй незнакомые типы и поля. Например, при пересборке `inventory-cache` через `filter(isInventoryItem)` потеряются предметы `t: 6`.
 - Для OL Map используй `src/core/olMap.ts` (`getOlMap`, `findLayerByName`, `createDragPanControl`) вместо локальных хаков.
 - Для цветов темы используй `src/core/themeColors.ts` и CSS custom properties (не хардкодь цвета).
 - Для игровых настроек (`localStorage['settings']`) используй `src/core/gameSettings.ts`: `readGameSetting(key)`, `isGameDarkTheme()` и `supportsDarkGameBaselayer()`. Свой парсер со своим фолбэком не пиши — ключа у игрока может не быть, и дефолты игры знает только этот модуль.
