@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { Script } from 'node:vm';
+import { createContext, runInContext, Script } from 'node:vm';
 import { INVENTORY_CACHE_KEY, isProtectionFlagSupportAvailable } from './inventoryCache';
 import {
   isInventoryBroom,
@@ -157,6 +157,41 @@ describe('liveGameAudit', () => {
         svpDomPresent: true,
         settingsEntryPresent: false,
         windowShowInfo: 'undefined',
+      },
+    });
+  });
+
+  it('extracts asset basenames in ES2020 WebViews where Array.prototype.at is unavailable', () => {
+    const scriptElement = document.createElement('script');
+    scriptElement.src = `${location.origin}/packages/js/ol@10.6.0.js`;
+    document.head.appendChild(scriptElement);
+
+    const context = createContext({
+      window: {},
+      document,
+      location: {
+        href: `${location.origin}/app/`,
+        origin: location.origin,
+        hash: '',
+      },
+      URL,
+      performance: {
+        getEntriesByType: (type: string) =>
+          type === 'resource'
+            ? [{ name: `${location.origin}/app/script@0.7.2.9f2ad60b06.js` }]
+            : [],
+      },
+      sessionStorage: { getItem: () => null },
+      localStorage: { getItem: () => '[]' },
+      console: { log: jest.fn() },
+    });
+    runInContext('delete Array.prototype.at; delete String.prototype.at;', context);
+
+    const report: unknown = AUDIT.runInContext(context);
+    expect(report).toMatchObject({
+      versionAndAssets: {
+        domScripts: ['ol@10.6.0.js'],
+        observedGameResources: ['script@0.7.2.9f2ad60b06.js'],
       },
     });
   });

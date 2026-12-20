@@ -302,7 +302,9 @@
   }
 
   function extractAssetBasename(url) {
-    return url?.pathname.split('/').filter(Boolean).at(-1) ?? null;
+    if (!url) return null;
+    const segments = url.pathname.split('/').filter(Boolean);
+    return segments.length > 0 ? segments[segments.length - 1] : null;
   }
 
   function auditVersionAndAssets() {
