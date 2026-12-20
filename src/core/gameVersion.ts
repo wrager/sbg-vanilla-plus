@@ -21,7 +21,7 @@ const VERSION_HEADER = 'x-sbg-version';
 const DEFAULT_DETECTION_TIMEOUT_MS = 5000;
 
 let cachedVersion: string | null | undefined;
-let inventoryDeletionBlockedByVersionChange = false;
+let blockingUnsupportedVersion: string | null = null;
 let detectionWaiters: Array<() => void> = [];
 
 function normalizeVersion(raw: string): string {
@@ -32,13 +32,20 @@ function normalizeVersion(raw: string): string {
 
 function recordCapturedVersion(raw: string): void {
   const version = normalizeVersion(raw);
-  if (cachedVersion) {
-    // Первую версию сохраняем для UI. Более старый ответ в полёте не должен
-    // разрешить удаление после обнаружения неподдерживаемой версии.
-    if (!SBG_COMPATIBLE_VERSIONS.includes(version)) inventoryDeletionBlockedByVersionChange = true;
+  if (cachedVersion !== undefined && cachedVersion !== null) {
+    /*
+     * Первую версию сохраняем для UI. Поздний ответ с поддерживаемой версией
+     * не должен снять блокировку после обнаружения неподдерживаемой.
+     */
+    if (!SBG_COMPATIBLE_VERSIONS.includes(version) && blockingUnsupportedVersion === null) {
+      blockingUnsupportedVersion = version;
+    }
     return;
   }
   cachedVersion = version;
+  if (!SBG_COMPATIBLE_VERSIONS.includes(version)) {
+    blockingUnsupportedVersion = version;
+  }
   const resolved = detectionWaiters;
   detectionWaiters = [];
   for (const resolve of resolved) resolve();
@@ -121,21 +128,26 @@ export function initGameVersionDetection(
 /** Сбрасывает кэш и ожидающих. Только для тестов. */
 export function resetDetectedVersionForTest(): void {
   cachedVersion = undefined;
-  inventoryDeletionBlockedByVersionChange = false;
+  blockingUnsupportedVersion = null;
   detectionWaiters = [];
 }
 
 /** Переопределяет кэш напрямую. Только для тестов. */
 export function setDetectedVersionForTest(version: string | null): void {
   cachedVersion = version;
-  inventoryDeletionBlockedByVersionChange = false;
+  blockingUnsupportedVersion =
+    version !== null && !SBG_COMPATIBLE_VERSIONS.includes(version) ? version : null;
+}
+
+export function getInventoryDeletionBlockingVersion(): string | null {
+  return blockingUnsupportedVersion;
 }
 
 export function isSbgVersionSupportedForInventoryDeletion(): boolean {
   return (
     typeof cachedVersion === 'string' &&
     SBG_COMPATIBLE_VERSIONS.includes(cachedVersion) &&
-    !inventoryDeletionBlockedByVersionChange
+    blockingUnsupportedVersion === null
   );
 }
 

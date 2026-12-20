@@ -1,6 +1,7 @@
 import {
   compareVersions,
   getDetectedVersion,
+  getInventoryDeletionBlockingVersion,
   SBG_COMPATIBLE_VERSIONS,
   initGameVersionDetection,
   installGameVersionCapture,
@@ -162,16 +163,20 @@ describe('installGameVersionCapture', () => {
     await window.fetch(new URL('/api/self', location.href));
 
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(true);
+    expect(getInventoryDeletionBlockingVersion()).toBeNull();
 
     await window.fetch('/script.js');
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(true);
+    expect(getInventoryDeletionBlockingVersion()).toBeNull();
 
     await window.fetch('/api/discover');
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
     expect(getDetectedVersion()).toBe(SUPPORTED_VERSION);
+    expect(getInventoryDeletionBlockingVersion()).toBe(UNSUPPORTED_VERSION);
 
     await window.fetch('/api/inventory');
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
+    expect(getInventoryDeletionBlockingVersion()).toBe(UNSUPPORTED_VERSION);
   });
 
   test('поздний ответ с поддерживаемой версией не отменяет уже определённую неподдерживаемую', async () => {
@@ -184,8 +189,10 @@ describe('installGameVersionCapture', () => {
 
     await window.fetch('/api/self');
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
+    expect(getInventoryDeletionBlockingVersion()).toBe(UNSUPPORTED_VERSION);
     await window.fetch('/api/inventory');
     expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
+    expect(getInventoryDeletionBlockingVersion()).toBe(UNSUPPORTED_VERSION);
   });
 
   test('ошибка чтения заголовка не ломает fetch и перехват следующих ответов', async () => {
@@ -255,6 +262,16 @@ describe('initGameVersionDetection', () => {
 
     await initGameVersionDetection();
     expect(getDetectedVersion()).toBeNull();
+  });
+
+  test('getInventoryDeletionBlockingVersion отражает причину блокировки', () => {
+    expect(getInventoryDeletionBlockingVersion()).toBeNull();
+    setDetectedVersionForTest(null);
+    expect(getInventoryDeletionBlockingVersion()).toBeNull();
+    setDetectedVersionForTest(SUPPORTED_VERSION);
+    expect(getInventoryDeletionBlockingVersion()).toBeNull();
+    setDetectedVersionForTest(UNSUPPORTED_VERSION);
+    expect(getInventoryDeletionBlockingVersion()).toBe(UNSUPPORTED_VERSION);
   });
 
   test('ответ игры после таймаута в пять секунд разрешает удаление на поддерживаемой версии', async () => {

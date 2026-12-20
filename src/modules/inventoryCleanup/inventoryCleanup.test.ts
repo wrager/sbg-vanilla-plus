@@ -1608,7 +1608,7 @@ describe('inventoryCleanup module', () => {
   });
 
   const blockedKeysToast =
-    'Автоочистка пропустила ключи: не удалось проверить звёздочки и замочки.';
+    'Удаление ключей отключено: не удалось проверить защиту замочком и звёздочкой.';
 
   test.each([4, 'lock', { locked: true }])(
     'неизвестный f=%p блокирует удаление ключей, а ядра очищаются и остальные записи сохраняются',
@@ -1648,7 +1648,7 @@ describe('inventoryCleanup module', () => {
     },
   );
 
-  test('показывает тост при каждой очистке, пропустившей ключи', async () => {
+  test('показывает тост о пропуске ключей один раз за сессию, включая перезапуск модуля', async () => {
     setupInventoryDom(2955);
     const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
     localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
@@ -1667,13 +1667,14 @@ describe('inventoryCleanup module', () => {
     await flushPromises();
     await simulateDiscoverAndCacheWrite();
     await flushPromises();
+    void inventoryCleanup.disable();
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
 
     expect(inventoryDeleteCalls()).toHaveLength(0);
     expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
-    expect(showToast.mock.calls).toEqual([
-      [blockedKeysToast, { type: 'error' }],
-      [blockedKeysToast, { type: 'error' }],
-    ]);
+    expect(showToast.mock.calls).toEqual([[blockedKeysToast, { type: 'error' }]]);
   });
 
   test('изменение формата ключей во время удаления ядер сохраняет результат удаления ядер', async () => {
@@ -1713,7 +1714,7 @@ describe('inventoryCleanup module', () => {
     expect(showToast.mock.calls).toEqual([[blockedKeysToast, { type: 'error' }]]);
   });
 
-  test('новая версия в ответе удаления ядер отменяет оставшиеся запросы без тоста', async () => {
+  test('новая версия в ответе удаления ядер отменяет оставшиеся запросы и показывает тост с новой версией', async () => {
     const { invElement } = setupInventoryDom(2955);
     jest.spyOn(console, 'log').mockImplementation();
     const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
@@ -1750,24 +1751,64 @@ describe('inventoryCleanup module', () => {
       JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
     );
     expect(invElement.textContent).toBe('2950');
-    expect(showToast).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(
+      'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
+      { type: 'error' },
+    );
   });
 
-  test.each([null, '99.0.0'])('версия %p блокирует всю автоочистку без тоста', async (version) => {
-    setDetectedVersionForTest(version);
-    const { invElement } = setupInventoryDom(2955);
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Inventory auto-cleanup disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'версия $version блокирует всю автоочистку и показывает тост один раз за сессию',
+    async ({ version, expectedMessage }) => {
+      setDetectedVersionForTest(version);
+      const { invElement } = setupInventoryDom(2955);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      settings.limits.catalysers[5] = 0;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 0;
+      saveCleanupSettings(settings);
+      const items = [
+        { g: 'c5', t: 1, l: 5, a: 7 },
+        { g: 'cat5', t: 2, l: 5, a: 7 },
+        { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+      ];
+      simulateInventoryCacheWrite(items);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      void inventoryCleanup.disable();
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(0);
+      expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
+      expect(invElement.textContent).toBe('2955');
+      expect(showToast.mock.calls).toEqual([[expectedMessage, { type: 'error' }]]);
+    },
+  );
+
+  test('на неподдерживаемой версии без настроенных лимитов автоочистки тост не показывается', async () => {
+    setDetectedVersionForTest('99.0.0');
+    setupInventoryDom(2955);
     const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
-    const settings = defaultCleanupSettings();
-    settings.limits.cores[5] = 0;
-    settings.limits.catalysers[5] = 0;
-    settings.limits.referencesMode = 'fast';
-    settings.limits.referencesFastLimit = 0;
-    saveCleanupSettings(settings);
-    const items = [
-      { g: 'c5', t: 1, l: 5, a: 7 },
-      { g: 'cat5', t: 2, l: 5, a: 7 },
-      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
-    ];
+    saveCleanupSettings(defaultCleanupSettings());
+    const items = [{ g: 'c5', t: 1, l: 5, a: 7 }];
     simulateInventoryCacheWrite(items);
 
     void inventoryCleanup.enable();
@@ -1775,9 +1816,30 @@ describe('inventoryCleanup module', () => {
     await flushPromises();
 
     expect(inventoryDeleteCalls()).toHaveLength(0);
-    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
-    expect(invElement.textContent).toBe('2955');
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test('на неподдерживаемой версии тост не показывается при достаточных свободных слотах и срабатывает при достижении порога', async () => {
+    setDetectedVersionForTest('99.0.0');
+    const { invElement } = setupInventoryDom(2800);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast).not.toHaveBeenCalled();
+
+    invElement.textContent = '2955';
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(showToast.mock.calls).toEqual([
+      ['Inventory auto-cleanup disabled: game version 99.0.0 is not supported.', { type: 'error' }],
+    ]);
   });
 
   test.each([

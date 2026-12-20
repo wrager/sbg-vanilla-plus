@@ -14,6 +14,10 @@ import {
   readInventoryCache,
   INVENTORY_CACHE_KEY,
 } from '../../core/inventoryCache';
+import {
+  getKeyDeletionProtectionBlockedMessage,
+  getKeyDeletionVersionBlockedMessage,
+} from '../../core/inventoryDeletionMessages';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import {
@@ -1453,13 +1457,7 @@ function classifySelection(
 }
 
 function showKeyDeletionUnavailable(): void {
-  showToast(
-    t({
-      en: 'Key deletion is unavailable. Could not verify which keys are locked or starred.',
-      ru: 'Удаление ключей недоступно. Не удалось проверить, какие ключи отмечены замочком или звёздочкой.',
-    }),
-    { type: 'error' },
-  );
+  showToast(getKeyDeletionProtectionBlockedMessage(), { type: 'error' });
 }
 
 function validateDeleteAllowed(protectiveMode: boolean, cache: readonly unknown[]): boolean {
@@ -1573,9 +1571,14 @@ function applyDeletionLocally(
 }
 
 async function handleDeleteClick(): Promise<void> {
-  if (!refsSource || !isSbgVersionSupportedForInventoryDeletion()) return;
+  if (!refsSource) return;
   const selected = refsSource.getFeatures().filter(isFeatureSelected);
   if (selected.length === 0) return;
+
+  if (!isSbgVersionSupportedForInventoryDeletion()) {
+    showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
+    return;
+  }
 
   const protectiveMode = ownTeamMode === 'keep' || ownTeamMode === 'keepOne';
   const cache = readInventoryCache();
@@ -1610,7 +1613,10 @@ async function handleDeleteClick(): Promise<void> {
   if (trashButton) trashButton.disabled = true;
 
   try {
-    if (!isSbgVersionSupportedForInventoryDeletion()) return;
+    if (!isSbgVersionSupportedForInventoryDeletion()) {
+      showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
+      return;
+    }
     const freshCache = readInventoryCache();
     if (!isProtectionFlagSupportAvailable(freshCache)) {
       showKeyDeletionUnavailable();

@@ -7,6 +7,7 @@ import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   buildProtectedPointGuids,
+  hasRawReferenceOrMalformedEntry,
   isProtectionFlagSupportAvailable,
 } from './inventoryCache';
 import { ITEM_TYPE_REFERENCE, ITEM_TYPE_CORE } from './gameConstants';
@@ -324,6 +325,14 @@ describe('isProtectionFlagSupportAvailable', () => {
     expect(isProtectionFlagSupportAvailable(items)).toBe(false);
   });
 
+  test.each([null, 'raw', [3, 'guid'], { g: 'x', a: 1 }])(
+    'необъектная или бестиповая запись %p рядом с валидным ключом блокирует защиту',
+    (malformed) => {
+      const items = [ref('open', 'point-a', 5, 0), malformed];
+      expect(isProtectionFlagSupportAvailable(items)).toBe(false);
+    },
+  );
+
   test('неизвестное целое видно при чтении, его биты не считаются отметками', () => {
     const item = { g: 'ref', t: 3, l: 'point-a', a: 2, c: [30, 50], ti: 'Тестовая точка', f: 7 };
     localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify([item]));
@@ -381,6 +390,31 @@ describe('isProtectionFlagSupportAvailable', () => {
       { g: 's2', t: ITEM_TYPE_REFERENCE, l: 'p2', a: 3 },
     ];
     expect(isProtectionFlagSupportAvailable(items)).toBe(false);
+  });
+});
+
+describe('hasRawReferenceOrMalformedEntry', () => {
+  test('возвращает false для пустого массива и валидных не-ключей', () => {
+    expect(hasRawReferenceOrMalformedEntry([])).toBe(false);
+    expect(
+      hasRawReferenceOrMalformedEntry([
+        { g: 'c1', t: 1, l: 1, a: 1 },
+        { g: 'k1', t: 2, l: 2, a: 1 },
+        { g: 'b1', t: 4, l: 0, a: 1 },
+        { g: 's6', t: 6, l: 1, a: 1 },
+        { g: 's99', t: 99, l: 1, a: 1 },
+      ]),
+    ).toBe(false);
+  });
+
+  test.each([
+    { g: 'r1', t: ITEM_TYPE_REFERENCE, l: 'p1', a: 1, f: null },
+    null,
+    'raw',
+    [3, 'guid'],
+    { g: 'no-type', a: 1 },
+  ])('возвращает true при наличии записи %p', (entry) => {
+    expect(hasRawReferenceOrMalformedEntry([{ g: 'c1', t: 1, l: 1, a: 1 }, entry])).toBe(true);
   });
 });
 

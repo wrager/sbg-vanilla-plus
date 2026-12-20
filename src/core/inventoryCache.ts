@@ -89,11 +89,18 @@ export function buildProtectedPointGuids(items: readonly unknown[]): Set<string>
 export function isProtectionFlagSupportAvailable(items: readonly unknown[]): boolean {
   let hasReferences = false;
   for (const item of items) {
-    if (!isRecord(item) || item.t !== ITEM_TYPE_REFERENCE) continue;
+    if (!isRecord(item) || typeof item.t !== 'number') return false;
+    if (item.t !== ITEM_TYPE_REFERENCE) continue;
     if (!isInventoryReference(item) || !isKnownReferenceProtectionFlag(item.f)) return false;
     hasReferences = true;
   }
   return hasReferences;
+}
+
+export function hasRawReferenceOrMalformedEntry(items: readonly unknown[]): boolean {
+  return items.some(
+    (item) => !isRecord(item) || typeof item.t !== 'number' || item.t === ITEM_TYPE_REFERENCE,
+  );
 }
 
 export function areReferenceStacksDeletable(

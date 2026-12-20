@@ -1,9 +1,14 @@
 import type { IFeatureModule } from '../../core/moduleRegistry';
 import {
+  hasRawReferenceOrMalformedEntry,
   INVENTORY_CACHE_KEY,
   isProtectionFlagSupportAvailable,
   readInventoryCache,
 } from '../../core/inventoryCache';
+import {
+  getAutoCleanupVersionBlockedMessage,
+  getKeyDeletionProtectionBlockedMessage,
+} from '../../core/inventoryDeletionMessages';
 import { isSbgVersionSupportedForInventoryDeletion } from '../../core/gameVersion';
 import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDeletionMigrationGate';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
@@ -22,7 +27,6 @@ import { installSlowRefsDelete, uninstallSlowRefsDelete } from './slowRefsDelete
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
 import { isRecord } from '../../core/isRecord';
-import { t } from '../../core/l10n';
 import { showToast } from '../../core/toast';
 
 const MODULE_ID = 'inventoryCleanup';
@@ -32,6 +36,8 @@ const DISCOVER_PENDING_TIMEOUT_MS = 1000;
 const DEBUG_INV_KEY = 'svp_debug_inv';
 
 let cleanupInProgress = false;
+let versionBlockToastShown = false;
+let protectionBlockToastShown = false;
 let discoverPending = false;
 let discoverToken = 0;
 let discoverPendingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -71,18 +77,27 @@ async function runCleanup(): Promise<void> {
   }
 }
 
-function showSkippedKeysToast(): void {
-  showToast(
-    t({
-      en: 'Auto-cleanup skipped keys: could not verify favorites and locks.',
-      ru: 'Автоочистка пропустила ключи: не удалось проверить звёздочки и замочки.',
-    }),
-    { type: 'error' },
+function showAutoCleanupVersionBlockedOnce(): void {
+  if (versionBlockToastShown) return;
+  versionBlockToastShown = true;
+  showToast(getAutoCleanupVersionBlockedMessage(), { type: 'error' });
+}
+
+function showKeyProtectionBlockedOnce(): void {
+  if (protectionBlockToastShown) return;
+  protectionBlockToastShown = true;
+  showToast(getKeyDeletionProtectionBlockedMessage(), { type: 'error' });
+}
+
+function hasConfiguredAutoCleanupLimits(limits: ICleanupLimits): boolean {
+  return (
+    Object.values(limits.cores).some((limit) => limit !== -1) ||
+    Object.values(limits.catalysers).some((limit) => limit !== -1) ||
+    (limits.referencesMode === 'fast' && limits.referencesFastLimit !== -1)
   );
 }
 
 async function runCleanupImpl(): Promise<void> {
-  if (!isSbgVersionSupportedForInventoryDeletion()) return;
   const settings = loadCleanupSettings();
 
   const currentCount = readDebugInvCount() ?? readDomNumber('self-info__inv');
@@ -99,6 +114,13 @@ async function runCleanupImpl(): Promise<void> {
 
   const items = readInventoryCache();
   if (items.length === 0) return;
+
+  if (!isSbgVersionSupportedForInventoryDeletion()) {
+    if (hasConfiguredAutoCleanupLimits(settings.limits)) {
+      showAutoCleanupVersionBlockedOnce();
+    }
+    return;
+  }
 
   // Удержание ключей: ключи заблокированных и избранных точек (lock 0b10 или
   // favorite 0b01 поля item.f) удерживаются calculateDeletions/inventoryApi-guard'ами
@@ -129,10 +151,10 @@ async function runCleanupImpl(): Promise<void> {
   if (
     limitsForRun.referencesMode === 'fast' &&
     limitsForRun.referencesFastLimit !== -1 &&
-    items.some((item) => isRecord(item) && item.t === ITEM_TYPE_REFERENCE) &&
+    hasRawReferenceOrMalformedEntry(items) &&
     !isProtectionFlagSupportAvailable(items)
   ) {
-    showSkippedKeysToast();
+    showKeyProtectionBlockedOnce();
   }
   const deletions = calculateDeletions(items, limitsForRun);
   if (deletions.length === 0) return;
@@ -160,7 +182,11 @@ async function runCleanupImpl(): Promise<void> {
     showToast(`Очистка (${totalAmount}): ${summary}`);
   } catch (error) {
     if (error instanceof InventoryDeletionBlockedError) {
-      if (error.reason === 'marks') showSkippedKeysToast();
+      if (error.reason === 'marks') {
+        showKeyProtectionBlockedOnce();
+      } else {
+        showAutoCleanupVersionBlockedOnce();
+      }
       return;
     }
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
@@ -299,8 +325,14 @@ function installDiscoverFetchHook(): void {
   };
 }
 
+export function resetInventoryCleanupSessionForTest(): void {
+  versionBlockToastShown = false;
+  protectionBlockToastShown = false;
+}
+
 /** Сбрасывает перехватчик window.fetch между тестами. */
 export function uninstallDiscoverFetchHookForTest(): void {
+  resetInventoryCleanupSessionForTest();
   if (!discoverFetchInstalled) return;
   if (originalFetchBeforePatch) window.fetch = originalFetchBeforePatch;
   originalFetchBeforePatch = null;

@@ -15,6 +15,7 @@ import {
 import type { IDeletionEntry } from './cleanupCalculator';
 import { calculateDeletions } from './cleanupCalculator';
 import { registerModules as registerModulesForTest } from '../../core/moduleRegistry';
+import * as toast from '../../core/toast';
 import {
   loadFavorites as loadFavoritesForTest,
   resetForTests as resetFavoritesStoreForTests,
@@ -745,13 +746,23 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     );
   }
 
-  test.each([null, '99.0.0'])(
-    'неподтверждённая версия %s блокирует ручное удаление без тоста',
-    async (version) => {
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Key deletion disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Key deletion disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'неподтверждённая версия $version блокирует ручное удаление с тостом ошибки',
+    async ({ version, expectedMessage }) => {
       setDetectedVersionForTest(version);
       const cache = JSON.stringify([openKeys]);
       const button = await prepareSlowDeletion(cache);
       const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
       mockSlowDeletionRequests();
 
       button.click();
@@ -759,7 +770,7 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
 
       expect(confirmSpy).not.toHaveBeenCalled();
       expect(mockFetchFunction).not.toHaveBeenCalled();
-      expect(document.querySelector('.svp-toast')).toBeNull();
+      expect(showToast).toHaveBeenCalledWith(expectedMessage, { duration: 5000, type: 'error' });
       expect(localStorage.getItem('inventory-cache')).toBe(cache);
 
       if (version === null) {
@@ -788,8 +799,8 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
       expect(confirmSpy).not.toHaveBeenCalled();
       expect(mockFetchFunction).not.toHaveBeenCalled();
       expect(localStorage.getItem('inventory-cache')).toBe(cache);
-      expect(document.querySelector('.svp-toast')?.textContent).toMatch(
-        /key deletion is unavailable|удаление ключей недоступно/i,
+      expect(document.querySelector('.svp-toast')?.textContent).toBe(
+        'Key deletion disabled: could not verify lock and favorite protection.',
       );
     },
   );
@@ -804,6 +815,7 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
           : initialCache;
       const button = await prepareSlowDeletion(initialCache);
       jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
       mockSlowDeletionRequests();
       mockFetchFunction.mockImplementationOnce(() => {
         localStorage.setItem('inventory-cache', freshCache);
@@ -818,16 +830,35 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
       expect(mockFetchFunction).toHaveBeenCalledWith('/api/point?guid=point-1&status=1');
       expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
       expect(document.querySelector('.svp-cleanup-slow-modal')).toBeNull();
-      const toast = document.querySelector('.svp-toast');
-      if (change === 'schema') {
-        expect(toast?.textContent).toMatch(
-          /key deletion is unavailable|удаление ключей недоступно/i,
-        );
-      } else {
-        expect(toast).toBeNull();
-      }
+      const expectedMessage =
+        change === 'schema'
+          ? 'Key deletion disabled: could not verify lock and favorite protection.'
+          : 'Key deletion disabled: game version 99.0.0 is not supported.';
+      expect(showToast).toHaveBeenCalledWith(expectedMessage, { duration: 5000, type: 'error' });
     },
   );
+
+  test('ошибка DELETE в режиме "Медленно" показывается тостом ошибки', async () => {
+    const button = await prepareSlowDeletion(JSON.stringify([openKeys]));
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    mockFetchFunction.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'DELETE'
+          ? new Response(null, { status: 500 })
+          : new Response(JSON.stringify({ data: { te: 1 } })),
+      ),
+    );
+
+    button.click();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('.svp-cleanup-slow-modal')).toBeNull();
+    expect(showToast).toHaveBeenCalledWith('Deletion error: HTTP 500', {
+      duration: 5000,
+      type: 'error',
+    });
+  });
 
   test('mix-кэш (часть стопок без f): кнопка кликается, но runSlowDelete отбивается до confirm', async () => {
     // Все предусловия для запуска runSlowDelete присутствуют: режим slow,

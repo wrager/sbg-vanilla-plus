@@ -10,6 +10,10 @@ import {
   isProtectionFlagSupportAvailable,
   readInventoryCache,
 } from '../../core/inventoryCache';
+import {
+  getKeyDeletionProtectionBlockedMessage,
+  getKeyDeletionVersionBlockedMessage,
+} from '../../core/inventoryDeletionMessages';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
@@ -18,6 +22,7 @@ import type { IDeletionEntry } from './cleanupCalculator';
 import { loadCleanupSettings } from './cleanupSettings';
 import {
   deleteInventoryItems,
+  InventoryDeletionBlockedError,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -220,16 +225,15 @@ function showSlowErrorToast(message: string): void {
 }
 
 function showKeyDeletionUnavailable(): void {
-  showSlowErrorToast(
-    t({
-      en: 'Key deletion is unavailable. Could not verify which keys are locked or starred.',
-      ru: 'Удаление ключей недоступно. Не удалось проверить, какие ключи отмечены замочком или звёздочкой.',
-    }),
-  );
+  showSlowErrorToast(getKeyDeletionProtectionBlockedMessage());
 }
 
 async function runSlowDelete(): Promise<void> {
-  if (slowDeleteInFlight || !isSbgVersionSupportedForInventoryDeletion()) return;
+  if (slowDeleteInFlight) return;
+  if (!isSbgVersionSupportedForInventoryDeletion()) {
+    showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
+    return;
+  }
   slowDeleteInFlight = true;
   setSlowDeleteRunBusy(true);
   try {
@@ -324,6 +328,7 @@ async function runSlowDelete(): Promise<void> {
 
     if (!isSbgVersionSupportedForInventoryDeletion()) {
       progress.close();
+      showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
       return;
     }
     const freshCache = readInventoryCache();
@@ -426,11 +431,19 @@ async function runSlowDelete(): Promise<void> {
       }
     } catch (error) {
       progress.close();
+      if (error instanceof InventoryDeletionBlockedError) {
+        showSlowErrorToast(
+          error.reason === 'version'
+            ? getKeyDeletionVersionBlockedMessage()
+            : getKeyDeletionProtectionBlockedMessage(),
+        );
+        return;
+      }
       const message =
         error instanceof Error
           ? error.message
           : t({ en: 'Unknown error', ru: 'Неизвестная ошибка' });
-      showSlowToast(t({ en: 'Deletion error: ', ru: 'Ошибка удаления: ' }) + message);
+      showSlowErrorToast(t({ en: 'Deletion error: ', ru: 'Ошибка удаления: ' }) + message);
     }
   } finally {
     slowDeleteInFlight = false;

@@ -927,9 +927,18 @@ describe('refsOnMap lock protection', () => {
     return fetchRequests;
   }
 
-  test.each([null, '99.0.0'])(
-    'показывает ключи на карте, но блокирует удаление на неподтверждённой версии %s без тоста',
-    async (version) => {
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Key deletion disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Key deletion disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'показывает ключи на карте, но блокирует удаление на неподтверждённой версии $version с тостом ошибки',
+    async ({ version, expectedMessage }) => {
       setDetectedVersionForTest(version);
       const cache = JSON.stringify([openKeys]);
       const features = await openMapWithKeys(cache);
@@ -944,7 +953,7 @@ describe('refsOnMap lock protection', () => {
 
       expect(confirmDeletion).not.toHaveBeenCalled();
       expect(fetchRequests).not.toHaveBeenCalled();
-      expect(document.querySelector('.svp-toast')).toBeNull();
+      expect(document.querySelector('.svp-toast')?.textContent).toBe(expectedMessage);
       expect(localStorage.getItem('inventory-cache')).toBe(cache);
 
       if (version === null) {
@@ -981,8 +990,8 @@ describe('refsOnMap lock protection', () => {
       expect(confirmDeletion).not.toHaveBeenCalled();
       expect(fetchRequests).not.toHaveBeenCalled();
       expect(localStorage.getItem('inventory-cache')).toBe(cache);
-      expect(document.querySelector('.svp-toast')?.textContent).toMatch(
-        /key deletion is unavailable|удаление ключей недоступно/i,
+      expect(document.querySelector('.svp-toast')?.textContent).toBe(
+        'Key deletion disabled: could not verify lock and favorite protection.',
       );
     },
   );
@@ -1015,14 +1024,11 @@ describe('refsOnMap lock protection', () => {
       expect(confirmDeletion).toHaveBeenCalledTimes(1);
       expect(fetchRequests).not.toHaveBeenCalled();
       expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
-      const toast = document.querySelector('.svp-toast');
-      if (change === 'version') {
-        expect(toast).toBeNull();
-      } else {
-        expect(toast?.textContent).toMatch(
-          /key deletion is unavailable|удаление ключей недоступно/i,
-        );
-      }
+      const expectedMessage =
+        change === 'version'
+          ? 'Key deletion disabled: game version 99.0.0 is not supported.'
+          : 'Key deletion disabled: could not verify lock and favorite protection.';
+      expect(document.querySelector('.svp-toast')?.textContent).toBe(expectedMessage);
     },
   );
 

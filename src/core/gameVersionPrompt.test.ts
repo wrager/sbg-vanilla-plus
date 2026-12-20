@@ -1,4 +1,5 @@
 import {
+  getInventoryDeletionBlockingVersion,
   isSbgVersionSupportedForInventoryDeletion,
   resetDetectedVersionForTest,
   SBG_COMPATIBLE_VERSIONS,
@@ -11,9 +12,27 @@ import { isDisabled } from './killswitch';
 // Раньше здесь стояла конкретная «будущая» версия, и тесты падали в тот момент,
 // когда скрипт переводили на неё.
 const UNSUPPORTED_VERSION = '999.0.0';
+const SUPPORTED_LIST = SBG_COMPATIBLE_VERSIONS.join(', ');
 
-const RUSSIAN_STARTUP_WARNING =
-  'SBG Vanilla+ ещё не адаптирован к новой версии SBG. Удаление ключей и автоочистка выключены. ОК — включить остальной функционал. Отмена — продолжить без него.';
+const RUSSIAN_UNSUPPORTED_WARNING =
+  `SBG Vanilla+ не тестировался на версии игры ${UNSUPPORTED_VERSION} (поддерживаются: ${SUPPORTED_LIST}).\n` +
+  `Автоочистка инвентаря и удаление ключей будут отключены.\n\n` +
+  `ОК — включить скрипт, Отмена — продолжить без скрипта.`;
+
+const RUSSIAN_UNKNOWN_WARNING =
+  `SBG Vanilla+ не смог определить версию игры (поддерживаются: ${SUPPORTED_LIST}).\n` +
+  `Пока версия не подтверждена, автоочистка инвентаря и удаление ключей отключены.\n\n` +
+  `ОК — включить скрипт, Отмена — продолжить без скрипта.`;
+
+const ENGLISH_UNSUPPORTED_WARNING =
+  `SBG Vanilla+ has not been tested with game version ${UNSUPPORTED_VERSION} (supported: ${SUPPORTED_LIST}).\n` +
+  `Inventory auto-cleanup and key deletion will be disabled.\n\n` +
+  `OK — run the script, Cancel — continue without it.`;
+
+const ENGLISH_UNKNOWN_WARNING =
+  `SBG Vanilla+ could not determine the game version (supported: ${SUPPORTED_LIST}).\n` +
+  `Until the version is verified, inventory auto-cleanup and key deletion are disabled.\n\n` +
+  `OK — run the script, Cancel — continue without it.`;
 
 describe('ensureSbgVersionSupported', () => {
   let confirmSpy: jest.SpyInstance;
@@ -64,21 +83,42 @@ describe('ensureSbgVersionSupported', () => {
   );
 
   test.each([
-    { version: null, confirmed: true },
-    { version: null, confirmed: false },
-    { version: UNSUPPORTED_VERSION, confirmed: true },
-    { version: UNSUPPORTED_VERSION, confirmed: false },
+    {
+      version: null,
+      confirmed: true,
+      expectedMessage: RUSSIAN_UNKNOWN_WARNING,
+      expectedBlocking: null,
+    },
+    {
+      version: null,
+      confirmed: false,
+      expectedMessage: RUSSIAN_UNKNOWN_WARNING,
+      expectedBlocking: null,
+    },
+    {
+      version: UNSUPPORTED_VERSION,
+      confirmed: true,
+      expectedMessage: RUSSIAN_UNSUPPORTED_WARNING,
+      expectedBlocking: UNSUPPORTED_VERSION,
+    },
+    {
+      version: UNSUPPORTED_VERSION,
+      confirmed: false,
+      expectedMessage: RUSSIAN_UNSUPPORTED_WARNING,
+      expectedBlocking: UNSUPPORTED_VERSION,
+    },
   ])(
     'при версии $version и подтверждении $confirmed решение относится только к запуску SVP',
-    ({ version, confirmed }) => {
+    ({ version, confirmed, expectedMessage, expectedBlocking }) => {
       localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
       setDetectedVersionForTest(version);
       confirmSpy.mockReturnValue(confirmed);
 
       expect(ensureSbgVersionSupported()).toBe(confirmed);
       expect(confirmSpy).toHaveBeenCalledTimes(1);
-      expect(confirmSpy).toHaveBeenCalledWith(RUSSIAN_STARTUP_WARNING);
+      expect(confirmSpy).toHaveBeenCalledWith(expectedMessage);
       expect(isSbgVersionSupportedForInventoryDeletion()).toBe(false);
+      expect(getInventoryDeletionBlockingVersion()).toBe(expectedBlocking);
       expect(isDisabled()).toBe(false);
     },
   );
@@ -87,17 +127,21 @@ describe('ensureSbgVersionSupported', () => {
   // именно настройку игры: с языком браузера из jestPolyfills (en-US) тест был
   // бы зелёным и без ключа settings, то есть не отличал бы английскую игру от
   // отсутствующих настроек.
-  test('confirm-сообщение по-английски при языке игры en', () => {
-    Object.defineProperty(navigator, 'language', { value: 'ru-RU', configurable: true });
-    localStorage.setItem('settings', JSON.stringify({ lang: 'en' }));
-    setDetectedVersionForTest(UNSUPPORTED_VERSION);
+  test.each([
+    { version: UNSUPPORTED_VERSION, expectedMessage: ENGLISH_UNSUPPORTED_WARNING },
+    { version: null, expectedMessage: ENGLISH_UNKNOWN_WARNING },
+  ])(
+    'confirm-сообщение по-английски при языке игры en и версии $version',
+    ({ version, expectedMessage }) => {
+      Object.defineProperty(navigator, 'language', { value: 'ru-RU', configurable: true });
+      localStorage.setItem('settings', JSON.stringify({ lang: 'en' }));
+      setDetectedVersionForTest(version);
 
-    ensureSbgVersionSupported();
+      ensureSbgVersionSupported();
 
-    expect(confirmSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Key deletion and automatic cleanup are disabled'),
-    );
-  });
+      expect(confirmSpy).toHaveBeenCalledWith(expectedMessage);
+    },
+  );
 
   test('выбор не запоминается — confirm показывается при каждом вызове', () => {
     setDetectedVersionForTest(UNSUPPORTED_VERSION);
