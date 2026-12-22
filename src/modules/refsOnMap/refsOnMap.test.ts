@@ -643,15 +643,22 @@ describe('refsOnMap viewer', () => {
   test('removes follow key on close when it was absent before opening viewer', () => {
     // Ключ 'follow' отсутствует до showViewer - disableFollowMode пишет
     // 'false', restoreFollowMode обязан вернуть исходное состояние через
-    // removeItem, а не оставить явный 'false'.
+    // removeItem и включить флажок (дефолт игры при отсутствующем ключе).
     localStorage.removeItem('follow');
+    const checkbox = document.querySelector('#toggle-follow');
+    if (!(checkbox instanceof HTMLInputElement)) {
+      throw new Error('Отсутствует #toggle-follow');
+    }
+    checkbox.checked = true;
 
     setInventoryCache();
     clickShowButton();
     expect(localStorage.getItem('follow')).toBe('false');
+    expect(checkbox.checked).toBe(false);
 
     clickCloseButton();
     expect(localStorage.getItem('follow')).toBeNull();
+    expect(checkbox.checked).toBe(true);
   });
 
   test('restores inventory open state when it was open before opening viewer', () => {

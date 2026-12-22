@@ -1969,8 +1969,11 @@ function restoreFollowMode(): void {
   if (beforeOpenFollow === null) {
     // До showViewer ключ 'follow' отсутствовал. disableFollowMode записал
     // 'false', что для будущих сессий выглядит как явный выбор игрока.
-    // Восстанавливаем исходное состояние через removeItem.
+    // Восстанавливаем исходное состояние через removeItem и включаем флажок
+    // (при отсутствующем ключе игра считает слежение включённым).
     localStorage.removeItem('follow');
+    const checkbox = document.querySelector('#toggle-follow');
+    if (checkbox instanceof HTMLInputElement) checkbox.checked = true;
   } else if (beforeOpenFollow !== 'false') {
     localStorage.setItem('follow', beforeOpenFollow);
     const checkbox = document.querySelector('#toggle-follow');
