@@ -1146,7 +1146,60 @@ describe('refsOnMap viewer', () => {
       }
     });
 
-    test('styles.css выравнивает элементы bottomStack по правому краю и не отключает pointer-events на контейнере', () => {
+    test('повторный enable и showViewer после disable при открытом viewer не дублирует обработчики', async () => {
+      const addListenerSpy = jest.spyOn(document, 'addEventListener');
+      const removeListenerSpy = jest.spyOn(document, 'removeEventListener');
+      try {
+        setInventoryCache();
+        clickShowButton();
+        expect(map._clickListeners).toHaveLength(1);
+        expect(map._moveendListeners).toHaveLength(1);
+
+        await refsOnMap.disable();
+        const removedPointerDown = removeListenerSpy.mock.calls.some(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(removedPointerDown).toBe(true);
+        expect(map._clickListeners).toHaveLength(0);
+        expect(map._moveendListeners).toHaveLength(0);
+
+        addListenerSpy.mockClear();
+        removeListenerSpy.mockClear();
+
+        await refsOnMap.enable();
+        clickShowButton();
+
+        const addedPointerDownCalls = addListenerSpy.mock.calls.filter(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(addedPointerDownCalls).toHaveLength(1);
+        expect(map._clickListeners).toHaveLength(1);
+        expect(map._moveendListeners).toHaveLength(1);
+
+        const latestLayer = map.addLayer.mock.calls[map.addLayer.mock.calls.length - 1][0];
+        const features = latestLayer.getSource()?.getFeatures() ?? [];
+        expect(features.length).toBeGreaterThan(0);
+        tapMapFeature(features[0]);
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+        let cancelClicks = 0;
+        cancel?.addEventListener('click', () => {
+          cancelClicks++;
+        });
+        cancel?.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+        cancel?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(cancelClicks).toBe(1);
+        expect(features[0]?.getProperties?.().isSelected).toBe(false);
+      } finally {
+        addListenerSpy.mockRestore();
+        removeListenerSpy.mockRestore();
+      }
+    });
+
+    test('styles.css пропускает клики через контейнер bottomStack и принимает их на интерактивных элементах', () => {
       const style = document.createElement('style');
       style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
       document.head.appendChild(style);
@@ -1155,18 +1208,28 @@ describe('refsOnMap viewer', () => {
         if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
         const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
         const rules = Array.from(sheet.cssRules).filter(isStyleRule);
+        const findRule = (selector: string): CSSStyleRule | undefined =>
+          rules.find((rule) => rule.selectorText === selector);
 
-        const stackRule = rules.find(
-          (rule) => rule.selectorText === '.svp-refs-on-map-bottom-stack',
-        );
+        const stackRule = findRule('.svp-refs-on-map-bottom-stack');
         expect(stackRule?.style.getPropertyValue('align-items')).toBe('flex-end');
+        expect(stackRule?.style.getPropertyValue('pointer-events')).toBe('none');
 
-        const hasStackPointerEventsNone = rules.some(
-          (rule) =>
-            rule.selectorText.includes('svp-refs-on-map-bottom-stack') &&
-            rule.style.getPropertyValue('pointer-events') === 'none',
+        const infoRule = findRule('.svp-refs-on-map-selection-info');
+        expect(infoRule?.style.getPropertyValue('pointer-events')).toBe('none');
+
+        for (const selector of [
+          '.svp-refs-on-map-trash',
+          '.svp-refs-on-map-cancel',
+          '.svp-refs-on-map-mode',
+        ]) {
+          expect(findRule(selector)?.style.getPropertyValue('pointer-events')).toBe('auto');
+        }
+
+        const hasCooldownRule = rules.some((rule) =>
+          rule.selectorText.includes('svp-refs-on-map-bottom-stack--cooldown'),
         );
-        expect(hasStackPointerEventsNone).toBe(false);
+        expect(hasCooldownRule).toBe(false);
       } finally {
         style.remove();
       }
