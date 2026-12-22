@@ -322,4 +322,27 @@ describe('syncRefsCountForPoints', () => {
     expect(highlight['7']).toBeNull();
     expect(feature._changedCalls).toBe(0);
   });
+
+  test('переход undefined -> 1 -> 0: первый ключ записывает число 1, удаление последнего ставит 0', async () => {
+    const isLightLabelVisible = (value: unknown): boolean =>
+      typeof value !== 'undefined' && Boolean(value);
+    const highlight: Record<string, unknown> = { '4': false };
+    const feature = makeFeature({ highlight });
+    const olMap = makeMap([makeLayer('points', makeSource({ 'point-a': feature }))]);
+    mockGetOlMap.mockResolvedValue(olMap);
+
+    setInventory([{ g: 's1', t: 3, l: 'point-a', a: 1, f: null }]);
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(1);
+    expect(isLightLabelVisible(highlight['7'])).toBe(true);
+    expect(feature._changedCalls).toBe(1);
+
+    setInventory([]);
+    await syncRefsCountForPoints(['point-a']);
+
+    expect(highlight['7']).toBe(0);
+    expect(isLightLabelVisible(highlight['7'])).toBe(false);
+    expect(feature._changedCalls).toBe(2);
+  });
 });

@@ -1,3 +1,6 @@
+import { ReadableStream } from 'node:stream/web';
+import { setImmediate } from 'node:timers';
+import { TextDecoder, TextEncoder } from 'node:util';
 import {
   refsLayerSync,
   installDiscoverFetchHook,
@@ -12,8 +15,8 @@ import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 
 const mockSync = jest.mocked(syncRefsCountForPoints);
 
-async function flushMicrotasks(): Promise<void> {
-  for (let step = 0; step < 6; step++) {
+async function flushMicrotasks(steps = 16): Promise<void> {
+  for (let step = 0; step < steps; step++) {
     await Promise.resolve();
   }
 }
@@ -40,11 +43,85 @@ function makeDeferredBodyResponse(): IDeferredBody {
   return { response, resolve: resolveBody };
 }
 
+interface IStreamingBody {
+  response: Response;
+  enqueue: (chunk: string) => void;
+  close: () => void;
+}
+
+function wrapStreamAsResponse(
+  stream: ReadableStream<Uint8Array>,
+  delayCloneJsonMicrotask = false,
+  delayOwnJsonMicrotask = false,
+): Response {
+  let activeStream = stream;
+  let bodyUsed = false;
+  const response = new Response(null, { status: 200 });
+
+  Object.defineProperty(response, 'bodyUsed', {
+    get: () => bodyUsed,
+    configurable: true,
+  });
+
+  jest.spyOn(response, 'clone').mockImplementation(() => {
+    if (bodyUsed) {
+      throw new TypeError('Response body is already used');
+    }
+    const [firstBranch, secondBranch] = activeStream.tee();
+    activeStream = firstBranch;
+    return wrapStreamAsResponse(secondBranch, false, delayCloneJsonMicrotask);
+  });
+
+  jest.spyOn(response, 'json').mockImplementation(async () => {
+    if (bodyUsed) {
+      throw new TypeError('Response body is already used');
+    }
+    bodyUsed = true;
+    if (delayOwnJsonMicrotask) {
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    const reader = activeStream.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    text += decoder.decode();
+    const parsed: unknown = JSON.parse(text);
+    return parsed;
+  });
+
+  return response;
+}
+
+function makeStreamingJsonResponse(delayCloneJsonMicrotask = false): IStreamingBody {
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+    },
+  });
+
+  return {
+    response: wrapStreamAsResponse(stream, delayCloneJsonMicrotask),
+    enqueue: (chunk: string) => {
+      streamController?.enqueue(encoder.encode(chunk));
+    },
+    close: () => {
+      streamController?.close();
+    },
+  };
+}
+
 describe('refsLayerSync', () => {
   let origFetch: typeof window.fetch | undefined;
 
   beforeEach(() => {
-    jest.useFakeTimers();
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'] });
     origFetch = window.fetch;
     localStorage.clear();
     mockSync.mockReset();
@@ -126,7 +203,7 @@ describe('refsLayerSync', () => {
      * fetch(...).catch(...) -> await request.json() внутри new Promise -> .catch(...)
      * в doDiscovery -> запись inventory-cache через несколько микротасок после cloned.json().
      */
-    const gameDoDiscovery = new Promise<{ response: unknown }>((resolve) => {
+    void new Promise<{ response: unknown }>((resolve) => {
       void fetchPromise
         .catch(() => undefined)
         .then((request) => {
@@ -155,7 +232,7 @@ describe('refsLayerSync', () => {
     // На t = 500ms тело ответа завершается, игра обновляет кэш, а sync ждёт макротаску.
     jest.advanceTimersByTime(100);
     await flushMicrotasks();
-    await gameDoDiscovery;
+    expect(localStorage.getItem('inventory-cache')).toBe('updated');
     expect(mockSync).not.toHaveBeenCalled();
     jest.advanceTimersByTime(0);
     await flushMicrotasks();
@@ -163,6 +240,114 @@ describe('refsLayerSync', () => {
     expect(mockSync).toHaveBeenCalledTimes(1);
     expect(mockSync).toHaveBeenCalledWith(['point-a']);
     expect(cacheSeenBySync).toBe('updated');
+  });
+
+  test('потоковый ответ (500ms), клон завершается раньше оригинала по микротаскам: sync видит 3 ключа', async () => {
+    const streaming = makeStreamingJsonResponse();
+    const fetchSpy = jest.fn(() => {
+      setTimeout(() => {
+        streaming.enqueue('{"loot":[{"g":"ref-1",');
+        streaming.enqueue('"t":3,"l":"point-a","a":1}]}');
+        streaming.close();
+      }, 500);
+      return Promise.resolve(streaming.response);
+    });
+    window.fetch = fetchSpy;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 2 }]),
+    );
+
+    let cacheSeenBySync: string | null = null;
+    mockSync.mockImplementationOnce(() => {
+      cacheSeenBySync = localStorage.getItem('inventory-cache');
+      return Promise.resolve();
+    });
+
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    const fetchPromise = window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+
+    // Дополнительная микротаска перед request.json() гарантирует, что cloned.json() завершится раньше.
+    void fetchPromise
+      .then((response) => response.json())
+      .then(() => {
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 3 }]),
+        );
+      });
+
+    await flushMicrotasks(32);
+    jest.advanceTimersByTime(500);
+    await new Promise((resolve) => setImmediate(resolve));
+    await flushMicrotasks(32);
+
+    expect(mockSync).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks(32);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledWith(['point-a']);
+    expect(cacheSeenBySync).toBe(JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 3 }]));
+  });
+
+  test('потоковый ответ (500ms), оригинал завершается раньше клона по микротаскам: sync видит 3 ключа', async () => {
+    const streaming = makeStreamingJsonResponse(true);
+    const fetchSpy = jest.fn(() => {
+      setTimeout(() => {
+        streaming.enqueue('{"loot":[{"g":"ref-1","t":3,"l":"point-a","a":1}]}');
+        streaming.close();
+      }, 500);
+      return Promise.resolve(streaming.response);
+    });
+    window.fetch = fetchSpy;
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 2 }]),
+    );
+
+    let cacheSeenBySync: string | null = null;
+    mockSync.mockImplementationOnce(() => {
+      cacheSeenBySync = localStorage.getItem('inventory-cache');
+      return Promise.resolve();
+    });
+
+    installDiscoverFetchHook();
+    void refsLayerSync.enable();
+
+    const fetchPromise = window.fetch('/api/discover', {
+      method: 'post',
+      body: JSON.stringify({ guid: 'point-a' }),
+    });
+
+    void fetchPromise
+      .then((response) => response.json())
+      .then(() => {
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 3 }]),
+        );
+      });
+
+    await flushMicrotasks(32);
+    jest.advanceTimersByTime(500);
+    await new Promise((resolve) => setImmediate(resolve));
+    await flushMicrotasks(32);
+
+    expect(mockSync).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks(32);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledTimes(1);
+    expect(mockSync).toHaveBeenCalledWith(['point-a']);
+    expect(cacheSeenBySync).toBe(JSON.stringify([{ g: 'ref-1', t: 3, l: 'point-a', a: 3 }]));
   });
 
   test('HTTP 200 с полем error в теле - sync не вызывается', async () => {
