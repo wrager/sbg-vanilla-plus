@@ -5,7 +5,7 @@ import {
   isInventoryBroom,
   isInventoryItem,
 } from '../../core/inventoryTypes';
-import { parseInventoryCache } from './inventoryParser';
+import { readInventoryCache } from '../../core/inventoryCache';
 import * as cleanupCalculatorModule from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { saveCleanupSettings, defaultCleanupSettings } from './cleanupSettings';
@@ -121,57 +121,6 @@ describe('isInventoryItem', () => {
 
   test('rejects non-object', () => {
     expect(isInventoryItem(42)).toBe(false);
-  });
-});
-
-// --- inventoryParser ---
-
-describe('parseInventoryCache', () => {
-  afterEach(() => {
-    localStorage.removeItem('inventory-cache');
-  });
-
-  test('returns empty array when no cache', () => {
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('returns empty array for invalid JSON', () => {
-    localStorage.setItem('inventory-cache', 'not-json');
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('returns empty array for non-array JSON', () => {
-    localStorage.setItem('inventory-cache', '{"a":1}');
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('filters out invalid items', () => {
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'valid', t: 1, l: 5, a: 3 },
-        { invalid: true },
-        { g: 'also-valid', t: 3, l: 'point', a: 1 },
-      ]),
-    );
-    const result = parseInventoryCache();
-    expect(result).toHaveLength(2);
-    expect(result[0].g).toBe('valid');
-    expect(result[1].g).toBe('also-valid');
-  });
-
-  test('parses all item types', () => {
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'c1', t: 1, l: 3, a: 10 },
-        { g: 'k1', t: 2, l: 7, a: 5 },
-        { g: 'r1', t: 3, l: 'pg', a: 2 },
-        { g: 'b1', t: 4, l: 0, a: 1 },
-      ]),
-    );
-    const result = parseInventoryCache();
-    expect(result).toHaveLength(4);
   });
 });
 
@@ -733,7 +682,7 @@ describe('calculateDeletions', () => {
         { g: 'r-both', t: 3, l: 'p-both', a: 5, f: 3 },
       ]),
     );
-    const items = parseInventoryCache();
+    const items = readInventoryCache();
     const result = calculateDeletions(items, limits);
     expect(result).toEqual([
       { guid: 'r-null', type: 3, level: null, amount: 3, pointGuid: 'p-null' },
@@ -741,22 +690,32 @@ describe('calculateDeletions', () => {
     localStorage.removeItem('inventory-cache');
   });
 
-  test('fast mode (SBG 0.7.2): блокирует удаление ключей на миксе f: null и f: undefined', () => {
-    const limits = unlimitedLimits();
-    limits.referencesMode = 'fast';
-    limits.referencesFastLimit = 0;
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
-        { g: 'r-legacy', t: 3, l: 'p-legacy', a: 3 },
-      ]),
-    );
-    const items = parseInventoryCache();
-    const result = calculateDeletions(items, limits);
-    expect(result).toEqual([]);
-    localStorage.removeItem('inventory-cache');
-  });
+  test.each([
+    { label: 'отсутствие поля f', brokenItem: { g: 'r-legacy', t: 3, l: 'p-same', a: 3 } },
+    {
+      label: 'повреждённое поле f у второй стопки той же точки',
+      brokenItem: { g: 'r-bad', t: 3, l: 'p-same', a: 2, f: 'lock' },
+    },
+    {
+      label: 'повреждённая запись t=3 без количества',
+      brokenItem: { g: 'r-bad', t: 3, l: 'p-same' },
+    },
+  ])(
+    'fast mode (SBG 0.7.2): блокирует удаление ключей на смеси валидного и проблемного ключа одной точки ($label)',
+    ({ brokenItem }) => {
+      const limits = unlimitedLimits();
+      limits.referencesMode = 'fast';
+      limits.referencesFastLimit = 0;
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([{ g: 'r-null', t: 3, l: 'p-same', a: 5, f: null }, brokenItem]),
+      );
+      const items = readInventoryCache();
+      const result = calculateDeletions(items, limits);
+      expect(result).toEqual([]);
+      localStorage.removeItem('inventory-cache');
+    },
+  );
 });
 
 // --- formatDeletionSummary ---

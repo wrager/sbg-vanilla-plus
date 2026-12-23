@@ -103,7 +103,6 @@
 | `cleanupSettings.ts`    | Настройки: load/save, type guards, миграция v1→v2                                                |
 | `cleanupSettingsUi.ts`  | UI настроек: панель, кнопка «Настроить»                                                          |
 | `inventoryApi.ts`       | HTTP DELETE, финальный guard, обновление кеша                                                    |
-| `inventoryParser.ts`    | Парсинг inventory-cache из localStorage                                                          |
 | `slowRefsDelete.ts`     | Slow mode: кнопка, fetchPointTeam, calculateSlowDeletions                                        |
 | `nativeGarbageGuard.ts` | Принудительное отключение нативного «Сборщика мусора» SBG 0.6.1 (POST /api/settings + DOM)       |
 | `styles.css`            | Стили панели настроек, прогресс-бара slow mode                                                   |
