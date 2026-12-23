@@ -1032,4 +1032,66 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     confirmSpy.mockRestore();
     fetchSpy.mockRestore();
   });
+
+  test('обновляет #self-info__inv в "0" при полном опустошении инвентаря', async () => {
+    localStorage.setItem(
+      'svp_inventoryCleanup',
+      JSON.stringify({
+        version: 2,
+        limits: {
+          cores: fullLevelLimits(),
+          catalysers: fullLevelLimits(),
+          referencesMode: 'slow',
+          referencesFastLimit: -1,
+          referencesAlliedLimit: 0,
+          referencesNotAlliedLimit: 0,
+        },
+        minFreeSlots: 100,
+      }),
+    );
+    setPlayerTeam(1);
+    setLockMigrationDone();
+    localStorage.setItem('auth', 'test-token');
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'point-1', a: 5, f: 0 }]),
+    );
+    const inventoryElement = document.createElement('span');
+    inventoryElement.id = 'self-info__inv';
+    inventoryElement.textContent = '5';
+    document.body.appendChild(inventoryElement);
+    makeBar();
+    await loadFavoritesForTest();
+
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const fetchSpy = jest.spyOn(window, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/point')) {
+        return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } }), { status: 200 }));
+      }
+      if (url.includes('/api/inventory')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: { total: 0 } }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      installSlowRefsDelete();
+      const button = getButton();
+      if (!button) throw new Error('button missing');
+      button.click();
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+
+      expect(inventoryElement.textContent).toBe('0');
+      expect(localStorage.getItem('inventory-cache')).toBe('[]');
+    } finally {
+      confirmSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
 });

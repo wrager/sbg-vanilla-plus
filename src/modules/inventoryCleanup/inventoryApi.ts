@@ -11,7 +11,11 @@ import { isRecord } from '../../core/isRecord';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
 export interface IDeleteResult {
-  total: number;
+  total: number | null;
+}
+
+interface IDeleteInventoryOptions {
+  onGroupDeleted?: (deletedGroup: readonly IDeletionEntry[], total: number) => void;
 }
 
 /**
@@ -46,15 +50,21 @@ function buildAuthHeaders(): Record<string, string> {
   };
 }
 
-function groupByType(deletions: readonly IDeletionEntry[]): Map<number, Record<string, number>> {
-  const grouped = new Map<number, Record<string, number>>();
+interface IDeletionGroup {
+  selection: Record<string, number>;
+  entries: IDeletionEntry[];
+}
+
+function groupByType(deletions: readonly IDeletionEntry[]): Map<number, IDeletionGroup> {
+  const grouped = new Map<number, IDeletionGroup>();
   for (const entry of deletions) {
-    let selection = grouped.get(entry.type);
-    if (!selection) {
-      selection = {};
-      grouped.set(entry.type, selection);
+    let group = grouped.get(entry.type);
+    if (!group) {
+      group = { selection: {}, entries: [] };
+      grouped.set(entry.type, group);
     }
-    selection[entry.guid] = (selection[entry.guid] ?? 0) + entry.amount;
+    group.selection[entry.guid] = (group.selection[entry.guid] ?? 0) + entry.amount;
+    group.entries.push(entry);
   }
   return grouped;
 }
@@ -62,8 +72,15 @@ function groupByType(deletions: readonly IDeletionEntry[]): Map<number, Record<s
 /** Типы предметов, удаление которых разрешено. Спецпредметы (вёники) защищены. */
 const DELETABLE_TYPES = new Set([ITEM_TYPE_CORE, ITEM_TYPE_CATALYSER, ITEM_TYPE_REFERENCE]);
 
+let internalCacheWriteDepth = 0;
+
+export function isInternalInventoryCacheWrite(): boolean {
+  return internalCacheWriteDepth > 0;
+}
+
 export async function deleteInventoryItems(
   deletions: readonly IDeletionEntry[],
+  options?: IDeleteInventoryOptions,
 ): Promise<IDeleteResult> {
   const hasReferences = deletions.some((entry) => entry.type === ITEM_TYPE_REFERENCE);
 
@@ -104,13 +121,13 @@ export async function deleteInventoryItems(
   }
 
   const grouped = groupByType(deletions);
-  let lastTotal = 0;
+  let lastTotal: number | null = null;
 
-  for (const [type, selection] of grouped) {
+  for (const [type, group] of grouped) {
     const response = await fetch('/api/inventory', {
       method: 'DELETE',
       headers: buildAuthHeaders(),
-      body: JSON.stringify({ selection, tab: type }),
+      body: JSON.stringify({ selection: group.selection, tab: type }),
     });
 
     if (!response.ok) {
@@ -135,6 +152,7 @@ export async function deleteInventoryItems(
     }
 
     lastTotal = total;
+    options?.onGroupDeleted?.(group.entries, total);
   }
 
   return { total: lastTotal };
@@ -187,7 +205,10 @@ export function updatePointRefCount(): void {
   refElement.setAttribute('data-has', count > 0 ? '1' : '0');
 }
 
-export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void {
+export function updateInventoryCache(
+  deletions: readonly IDeletionEntry[],
+  appliedMaxRemainingByGuid?: Map<string, number>,
+): void {
   const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
   if (!raw) {
     console.warn('[SVP inventoryCleanup] inventory-cache отсутствует, пропуск обновления');
@@ -211,6 +232,7 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
   for (const entry of deletions) {
     deletedByGuid.set(entry.guid, (deletedByGuid.get(entry.guid) ?? 0) + entry.amount);
   }
+  const seenDeletedGuids = new Set<string>();
 
   /*
    * Не фильтруем кэш через isInventoryItem: игра добавляет новые типы предметов
@@ -218,21 +240,59 @@ export function updateInventoryCache(deletions: readonly IDeletionEntry[]): void
    * кэша до следующего полного обновления инвентаря.
    */
   const remaining: unknown[] = [];
+  let didChange = false;
   for (const item of parsed) {
     if (!isRecord(item) || typeof item.g !== 'string' || typeof item.a !== 'number') {
       remaining.push(item);
       continue;
     }
     const deletedAmount = deletedByGuid.get(item.g);
-    if (deletedAmount === undefined) {
-      remaining.push(item);
+    if (deletedAmount !== undefined) {
+      seenDeletedGuids.add(item.g);
+      const nextAmount = item.a - deletedAmount;
+      appliedMaxRemainingByGuid?.set(item.g, Math.max(0, nextAmount));
+      if (nextAmount !== item.a || nextAmount <= 0) {
+        didChange = true;
+      }
+      if (nextAmount > 0) {
+        remaining.push({ ...item, a: nextAmount });
+      }
       continue;
     }
-    const nextAmount = item.a - deletedAmount;
-    if (nextAmount > 0) {
-      remaining.push({ ...item, a: nextAmount });
+    /*
+     * Параллельные запросы игры (POST /api/marks, POST /api/attack2) переписывают
+     * кэш снимком, прочитанным до await: зажимаем уже удалённые в этом прогоне
+     * guid сверху их остатком без повторного вычитания.
+     */
+    const maxRemaining = appliedMaxRemainingByGuid?.get(item.g);
+    if (maxRemaining !== undefined) {
+      if (maxRemaining <= 0) {
+        didChange = true;
+        continue;
+      }
+      if (item.a > maxRemaining) {
+        didChange = true;
+        remaining.push({ ...item, a: maxRemaining });
+        continue;
+      }
+    }
+    remaining.push(item);
+  }
+
+  if (appliedMaxRemainingByGuid) {
+    for (const guid of deletedByGuid.keys()) {
+      if (!seenDeletedGuids.has(guid)) {
+        appliedMaxRemainingByGuid.set(guid, 0);
+      }
     }
   }
 
-  localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  if (!didChange) return;
+
+  internalCacheWriteDepth++;
+  try {
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(remaining));
+  } finally {
+    internalCacheWriteDepth--;
+  }
 }

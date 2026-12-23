@@ -6,17 +6,21 @@ import {
   isInventoryItem,
 } from '../../core/inventoryTypes';
 import { parseInventoryCache } from './inventoryParser';
-import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
+import * as cleanupCalculatorModule from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { saveCleanupSettings, defaultCleanupSettings } from './cleanupSettings';
 import { inventoryCleanup, uninstallDiscoverFetchHookForTest } from './inventoryCleanup';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { registerModules } from '../../core/moduleRegistry';
+import * as refsHighlightSyncModule from '../../core/refsHighlightSync';
+import * as toastModule from '../../core/toast';
 import {
   loadFavorites,
   resetForTests as resetFavoritesStoreForTests,
   setLockMigrationDone,
 } from '../../core/favoritesStore';
+
+const { shouldRunCleanup, calculateDeletions, formatDeletionSummary } = cleanupCalculatorModule;
 
 async function seedFavoritesIdb(
   records: { guid: string; cooldown: number | null }[],
@@ -1784,6 +1788,851 @@ describe('inventoryCleanup module', () => {
         const body = (init as { body?: unknown }).body;
         if (typeof body !== 'string') continue;
         expect(body).not.toContain('r-locked');
+      }
+    });
+  });
+
+  describe('обнуление инвентаря и устойчивость к частичному сбою DELETE', () => {
+    let consoleLogSpy: jest.SpyInstance;
+    let consoleErrorSpy: jest.SpyInstance;
+    let showToastSpy: jest.SpyInstance;
+    let syncRefsSpy: jest.SpyInstance;
+
+    function extractRequestUrl(input: RequestInfo | URL): string {
+      if (typeof input === 'string') return input;
+      if (input instanceof URL) return input.toString();
+      return input.url;
+    }
+
+    function createOpenPointPopup(pointGuid: string, initialCount: number): HTMLSpanElement {
+      const popup = document.createElement('div');
+      popup.className = 'info popup';
+      popup.dataset.guid = pointGuid;
+      const referenceElement = document.createElement('span');
+      referenceElement.id = 'i-ref';
+      referenceElement.textContent = `КЛЮЧ ${initialCount}/100`;
+      referenceElement.setAttribute('data-has', initialCount > 0 ? '1' : '0');
+      popup.appendChild(referenceElement);
+      document.body.appendChild(popup);
+      return referenceElement;
+    }
+
+    function isUnknownArray(value: unknown): value is unknown[] {
+      return Array.isArray(value);
+    }
+
+    function readRawInventoryCache(): unknown {
+      const raw = localStorage.getItem('inventory-cache');
+      if (raw === null) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return parsed;
+    }
+
+    function parseDeleteCallBody(call: unknown[]): unknown {
+      const init = call[1];
+      if (typeof init !== 'object' || init === null || !('body' in init)) return null;
+      if (typeof init.body !== 'string') return null;
+      const parsed: unknown = JSON.parse(init.body);
+      return parsed;
+    }
+
+    function appendLootToCacheSnapshot(
+      loot: readonly { g: string; t: number; l: number; a: number }[],
+    ): unknown[] {
+      const current = readRawInventoryCache();
+      if (!isUnknownArray(current)) throw new Error('expected array cache');
+      const next = current.map((entry) =>
+        typeof entry === 'object' && entry !== null ? { ...entry } : entry,
+      );
+      for (const dropped of loot) {
+        const existing = next.find(
+          (entry): entry is { g: string; a: number } =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            'g' in entry &&
+            entry.g === dropped.g &&
+            'a' in entry &&
+            typeof entry.a === 'number',
+        );
+        if (existing) {
+          existing.a += dropped.a;
+        } else {
+          next.push({ ...dropped });
+        }
+      }
+      return next;
+    }
+
+    beforeEach(() => {
+      consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
+      consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
+      showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      syncRefsSpy = jest
+        .spyOn(refsHighlightSyncModule, 'syncRefsCountForPoints')
+        .mockResolvedValue();
+    });
+
+    afterEach(() => {
+      consoleLogSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+      showToastSpy.mockRestore();
+      syncRefsSpy.mockRestore();
+    });
+
+    test('обновляет #self-info__inv в "0" при полном опустошении инвентаря', async () => {
+      deleteTotalResponse = 0;
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      saveCleanupSettings(settings);
+      localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'c1', t: 1, l: 5, a: 8 }]));
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(invElement.textContent).toBe('0');
+      expect(readRawInventoryCache()).toEqual([]);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (8): Co5 ×8');
+    });
+
+    test('при частичном сбое сохраняет прогресс успешной группы, останавливается перед третьей и показывает частичную сводку', async () => {
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2500 } }));
+          }
+          return Promise.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const referenceElement = createOpenPointPopup('p1', 5);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.cores[1] = 0;
+      settings.limits.catalysers[3] = 1;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'c2', t: 1, l: 1, a: 4 },
+          { g: 'k1', t: 2, l: 3, a: 4 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 3 },
+        { g: 'k1', t: 2, l: 3, a: 4 },
+        { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+      ]);
+      expect(invElement.textContent).toBe('2500');
+      expect(referenceElement.textContent).toBe('КЛЮЧ 5/100');
+      expect(syncRefsSpy).not.toHaveBeenCalled();
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        '[SVP inventoryCleanup] Ошибка удаления:',
+        'HTTP 429',
+      );
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        'Частичная очистка (9): Co5 ×5, Co1 ×4. Ошибка: HTTP 429',
+        { type: 'error' },
+      );
+    });
+
+    test('при частичном сбое после успешной группы ключей обновляет #i-ref и syncRefsCountForPoints', async () => {
+      const calculateSpy = jest
+        .spyOn(cleanupCalculatorModule, 'calculateDeletions')
+        .mockReturnValue([
+          { guid: 'r1', type: 3, level: null, amount: 4, pointGuid: 'p1' },
+          { guid: 'c1', type: 1, level: 5, amount: 5 },
+        ]);
+
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2500 } }));
+          }
+          return Promise.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      try {
+        const { invElement } = setupInventoryDom(2950, 3000);
+        const referenceElement = createOpenPointPopup('p1', 5);
+        const settings = defaultCleanupSettings();
+        saveCleanupSettings(settings);
+        setLockMigrationDone();
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([
+            { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+            { g: 'c1', t: 1, l: 5, a: 8 },
+          ]),
+        );
+
+        void inventoryCleanup.enable();
+        await simulateDiscoverAndCacheWrite();
+        await flushPromises();
+
+        expect(inventoryDeleteCalls()).toHaveLength(2);
+        expect(readRawInventoryCache()).toEqual([
+          { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+          { g: 'c1', t: 1, l: 5, a: 8 },
+        ]);
+        expect(invElement.textContent).toBe('2500');
+        expect(referenceElement.textContent).toBe('КЛЮЧ 1/100');
+        expect(syncRefsSpy).toHaveBeenCalledTimes(1);
+        expect(syncRefsSpy).toHaveBeenCalledWith(['p1']);
+        expect(showToastSpy).toHaveBeenCalledTimes(1);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Частичная очистка (4): Ref ×4. Ошибка: HTTP 429',
+          { type: 'error' },
+        );
+      } finally {
+        calculateSpy.mockRestore();
+      }
+    });
+
+    test('при сбое первой группы показывает обычную ошибку очистки без изменения кэша и останавливается', async () => {
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          return Promise.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 8 },
+        { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+      ]);
+      expect(invElement.textContent).toBe('2950');
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Ошибка очистки: HTTP 429', { type: 'error' });
+    });
+
+    test('при полном успехе нескольких групп вычитает каждую группу один раз и синхронизирует UI', async () => {
+      let inventoryCallIndex = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          const total = inventoryCallIndex === 1 ? 2945 : 2941;
+          return Promise.resolve(makeJsonResponse({ count: { total } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const referenceElement = createOpenPointPopup('p1', 5);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c1', t: 1, l: 5, a: 3 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ]);
+      expect(invElement.textContent).toBe('2941');
+      expect(referenceElement.textContent).toBe('КЛЮЧ 1/100');
+      expect(syncRefsSpy).toHaveBeenCalledTimes(1);
+      expect(syncRefsSpy).toHaveBeenCalledWith(['p1']);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (9): Co5 ×5, Ref ×4');
+    });
+
+    test('запись кэша в onGroupDeleted не сбрасывает discoverPending параллельного второго discover', async () => {
+      const firstDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      const secondDiscoverBodyDeferred: { resolve: ((value: unknown) => void) | null } = {
+        resolve: null,
+      };
+      let discoverCallIndex = 0;
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/discover')) {
+          discoverCallIndex++;
+          if (discoverCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ loot: [] }));
+          }
+          const bodyPromise = new Promise<unknown>((resolve) => {
+            secondDiscoverBodyDeferred.resolve = resolve;
+          });
+          const slowResponse = makeJsonResponse({});
+          const slowClone = makeJsonResponse({});
+          jest.spyOn(slowResponse, 'json').mockReturnValue(bodyPromise);
+          jest.spyOn(slowClone, 'json').mockReturnValue(bodyPromise);
+          jest.spyOn(slowResponse, 'clone').mockReturnValue(slowClone);
+          return Promise.resolve(slowResponse);
+        }
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return new Promise<Response>((resolve) => {
+              firstDeleteDeferred.resolve = resolve;
+            });
+          }
+          if (inventoryCallIndex === 2) {
+            return Promise.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+          }
+          const total = inventoryCallIndex === 3 ? 2905 : 2901;
+          return Promise.resolve(makeJsonResponse({ count: { total } }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 3;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 1;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c1', t: 1, l: 5, a: 8 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+
+      const secondDiscoverResponse = await window.fetch('/api/discover', {
+        method: 'post',
+        body: JSON.stringify({ guid: 'p2', wish: 0 }),
+      });
+
+      if (!firstDeleteDeferred.resolve) throw new Error('firstDeleteDeferred was not assigned');
+      firstDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2945 } }));
+      await flushPromises();
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+
+      if (!secondDiscoverBodyDeferred.resolve) {
+        throw new Error('secondDiscoverBodyDeferred was not assigned');
+      }
+      secondDiscoverBodyDeferred.resolve({ loot: [{ g: 'c2', t: 1, l: 5, a: 4 }] });
+      await secondDiscoverResponse.json();
+      const cacheAfterFirstRun = readRawInventoryCache();
+      if (!isUnknownArray(cacheAfterFirstRun)) throw new Error('expected array cache');
+      simulateInventoryCacheWrite([...cacheAfterFirstRun, { g: 'c2', t: 1, l: 5, a: 4 }]);
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(4);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+        { g: 'c2', t: 1, l: 5, a: 3 },
+      ]);
+      expect(invElement.textContent).toBe('2901');
+    });
+
+    test('перезапись inventory-cache старым снимком игры между DELETE-группами не откатывает прогресс прошлых групп', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2941 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2936 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.cores[1] = 0;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      const preCleanupSnapshot = [
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'c1', t: 1, l: 1, a: 4 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ];
+      localStorage.setItem('inventory-cache', JSON.stringify(preCleanupSnapshot));
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ]);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'c1', t: 1, l: 1, a: 4 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+      ]);
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2936 } }));
+      await flushPromises();
+
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+      ]);
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+    });
+
+    test('при частичном сбое HTTP 429 после записи старого снимка игры сохраняет списание первой группы и новую отметку без повторного удаления', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2945 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          const total = inventoryCallIndex === 3 ? 2940 : 2939;
+          return Promise.resolve(makeJsonResponse({ count: { total } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 2;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+      expect(invElement.textContent).toBe('2945');
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Частичная очистка (5): Co5 ×5. Ошибка: HTTP 429', {
+        type: 'error',
+      });
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      const allDeleteCalls = inventoryDeleteCalls();
+      expect(allDeleteCalls).toHaveLength(4);
+      const secondRunBodies = allDeleteCalls.slice(2).map(parseDeleteCallBody);
+      expect(secondRunBodies).toEqual([
+        { tab: 2, selection: { k3: 5 } },
+        { tab: 3, selection: { r1: 1 } },
+      ]);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 2, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+    });
+
+    test('запись старого снимка игры перед параллельным новым изучением зажимается сразу и сохраняет реальный новый лут', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      const secondDiscoverLoot = [
+        { g: 'c1', t: 1, l: 1, a: 1 },
+        { g: 'c5', t: 1, l: 5, a: 1 },
+      ];
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2945 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2941 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: secondDiscoverLoot }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+
+      const secondDiscoverResponse = await window.fetch('/api/discover', {
+        method: 'post',
+        body: JSON.stringify({ guid: 'p2', wish: 0 }),
+      });
+      await secondDiscoverResponse.json();
+      simulateInventoryCacheWrite(appendLootToCacheSnapshot(secondDiscoverLoot));
+      await flushPromises();
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2942 } }));
+      await flushPromises();
+
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 11 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+        { g: 'c1', t: 1, l: 1, a: 1 },
+      ]);
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      const allDeleteCalls = inventoryDeleteCalls();
+      expect(allDeleteCalls).toHaveLength(3);
+      expect(parseDeleteCallBody(allDeleteCalls[2])).toEqual({
+        tab: 1,
+        selection: { c5: 1 },
+      });
+    });
+
+    test('при ошибке localStorage.setItem в onGroupDeleted обновляет #self-info__inv серверным остатком, останавливает очередь и показывает тост ошибки', async () => {
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+        ]),
+      );
+      deleteTotalResponse = 2945;
+
+      const realPrototypeSetItem = Storage.prototype.setItem;
+      let cacheWritesAfterEnable = 0;
+      let failOnSecondCacheWrite = true;
+      const setItemSpy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+        this: Storage,
+        key: string,
+        value: string,
+      ): void {
+        if (key === 'inventory-cache') {
+          cacheWritesAfterEnable++;
+          if (failOnSecondCacheWrite && cacheWritesAfterEnable === 2) {
+            throw new Error('QuotaExceededError');
+          }
+        }
+        realPrototypeSetItem.call(this, key, value);
+      });
+
+      try {
+        void inventoryCleanup.enable();
+        await simulateDiscoverAndCacheWrite();
+        await flushPromises();
+
+        expect(inventoryDeleteCalls()).toHaveLength(1);
+        expect(invElement.textContent).toBe('2945');
+        expect(showToastSpy).toHaveBeenCalledTimes(1);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Частичная очистка (5): Co5 ×5. Ошибка: QuotaExceededError',
+          { type: 'error' },
+        );
+
+        failOnSecondCacheWrite = false;
+        deleteTotalResponse = 2935;
+        await simulateDiscoverAndCacheWrite();
+        await flushPromises();
+        expect(inventoryDeleteCalls()).toHaveLength(3);
+      } finally {
+        void inventoryCleanup.disable();
+        setItemSpy.mockRestore();
+      }
+    });
+
+    test('ветка own-property localStorage.setItem (Chrome/WebView) перехватывает игровой setJson, зажимает старый снимок и чисто снимается при disable', async () => {
+      const store = new Map<string, string>([
+        ['auth', 'test-token'],
+        [
+          'inventory-cache',
+          JSON.stringify([
+            { g: 'c5', t: 1, l: 5, a: 15 },
+            { g: 'k3', t: 2, l: 3, a: 15 },
+            { g: 'r2', t: 3, l: 'p2', a: 1, f: 0 },
+          ]),
+        ],
+      ]);
+      const ownSetItem = jest.fn(function (this: Storage, key: string, value: string): void {
+        store.set(key, value);
+      });
+      const fakeStorage: Storage = {
+        get length(): number {
+          return store.size;
+        },
+        key(index: number): string | null {
+          return Array.from(store.keys())[index] ?? null;
+        },
+        getItem(key: string): string | null {
+          return store.get(key) ?? null;
+        },
+        setItem: ownSetItem,
+        removeItem(key: string): void {
+          store.delete(key);
+        },
+        clear(): void {
+          store.clear();
+        },
+      };
+
+      const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(
+        window,
+        'localStorage',
+      );
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2945 } }));
+          }
+          return new Promise<Response>((resolve) => {
+            secondDeleteDeferred.resolve = resolve;
+          });
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      const savedSettingsRaw = localStorage.getItem('svp_inventoryCleanup');
+      if (savedSettingsRaw !== null) {
+        store.set('svp_inventoryCleanup', savedSettingsRaw);
+      }
+
+      const gameSetJson = function (this: Storage, key: string, payload: unknown): void {
+        this.setItem(key, JSON.stringify(payload));
+      };
+
+      Object.defineProperty(window, 'localStorage', {
+        value: fakeStorage,
+        configurable: true,
+      });
+
+      try {
+        void inventoryCleanup.enable();
+        expect(fakeStorage.setItem).not.toBe(ownSetItem);
+
+        await window.fetch('/api/discover', {
+          method: 'post',
+          body: JSON.stringify({ guid: 'p1', wish: 0 }),
+        });
+        gameSetJson.call(
+          fakeStorage,
+          'inventory-cache',
+          JSON.parse(store.get('inventory-cache') ?? '[]'),
+        );
+        await flushPromises();
+
+        expect(inventoryDeleteCalls()).toHaveLength(2);
+
+        gameSetJson.call(fakeStorage, 'inventory-cache', [
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+        ]);
+
+        if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+        secondDeleteDeferred.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+        await flushPromises();
+
+        expect(invElement.textContent).toBe('2945');
+        expect(JSON.parse(store.get('inventory-cache') ?? '[]')).toEqual([
+          { g: 'c5', t: 1, l: 5, a: 10 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+        ]);
+
+        void inventoryCleanup.disable();
+        expect(fakeStorage.setItem).toBe(ownSetItem);
+      } finally {
+        void inventoryCleanup.disable();
+        if (originalLocalStorageDescriptor) {
+          Object.defineProperty(window, 'localStorage', originalLocalStorageDescriptor);
+        }
       }
     });
   });

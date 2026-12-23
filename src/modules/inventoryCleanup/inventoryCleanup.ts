@@ -5,12 +5,14 @@ import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDe
 // legacy список SVP/CUI участвует только в favoritesMigration. inventoryCleanup
 // здесь использует список только как сигнал «миграция ещё не сделана».
 import { parseInventoryCache } from './inventoryParser';
+import type { IDeletionEntry } from './cleanupCalculator';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
 import { loadCleanupSettings } from './cleanupSettings';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { installNativeGarbageGuard, uninstallNativeGarbageGuard } from './nativeGarbageGuard';
 import {
   deleteInventoryItems,
+  isInternalInventoryCacheWrite,
   updateInventoryCache,
   updateDomInventoryCount,
   updatePointRefCount,
@@ -28,6 +30,7 @@ const DISCOVER_PENDING_TIMEOUT_MS = 1000;
 const DEBUG_INV_KEY = 'svp_debug_inv';
 
 let cleanupInProgress = false;
+let activeCleanupMaxRemainingByGuid: Map<string, number> | null = null;
 let discoverPending = false;
 let discoverToken = 0;
 let discoverPendingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,29 +125,51 @@ async function runCleanupImpl(): Promise<void> {
     deletions,
   );
 
+  const appliedMaxRemainingByGuid = new Map<string, number>();
+  const confirmedDeletions: IDeletionEntry[] = [];
+  activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
+
   try {
     // Финальный guard: deleteInventoryItems перечитает свежий inventory-cache
     // и проверит, что все удаляемые ключи всё ещё не относятся к заблокированным
     // или избранным точкам (lock 0b10 или favorite 0b01 поля f).
-    const result = await deleteInventoryItems(deletions);
-    updateInventoryCache(deletions);
-    updatePointRefCount();
-    // Синхронизация счётчика ключей на подписи точек на карте: после удаления
-    // ключей `highlight['7']` на feature остаётся stale (как и после discover -
-    // см. refsLayerSync). Один вызов с уникальными pointGuid из
-    // удалений - агрегатно для всех затронутых точек.
-    const refPointGuids = collectRefPointGuids(deletions);
-    if (refPointGuids.length > 0) {
-      void syncRefsCountForPoints(refPointGuids);
-    }
-    if (result.total > 0) {
-      updateDomInventoryCount(result.total);
-    }
+    /*
+     * Обновляем кэш и UI по мере удаления каждой группы: при сбое следующего
+     * DELETE уже удалённые предметы не останутся в локальном кэше.
+     */
+    await deleteInventoryItems(deletions, {
+      onGroupDeleted: (deletedGroup, total) => {
+        confirmedDeletions.push(...deletedGroup);
+        if (total >= 0) {
+          updateDomInventoryCount(total);
+        }
+        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
+        const referencePointGuids = collectRefPointGuids(deletedGroup);
+        if (referencePointGuids.length > 0) {
+          updatePointRefCount();
+          /*
+           * После удаления ключей highlight['7'] на feature остаётся устаревшим
+           * (как и после discover - см. refsLayerSync).
+           */
+          void syncRefsCountForPoints(referencePointGuids);
+        }
+      },
+    });
     showToast(`Очистка (${totalAmount}): ${summary}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
-    showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    if (confirmedDeletions.length > 0) {
+      const confirmedAmount = confirmedDeletions.reduce((sum, entry) => sum + entry.amount, 0);
+      const confirmedSummary = formatDeletionSummary(confirmedDeletions);
+      showToast(`Частичная очистка (${confirmedAmount}): ${confirmedSummary}. Ошибка: ${message}`, {
+        type: 'error',
+      });
+    } else {
+      showToast(`Ошибка очистки: ${message}`, { type: 'error' });
+    }
+  } finally {
+    activeCleanupMaxRemainingByGuid = null;
   }
 }
 
@@ -286,6 +311,7 @@ export function uninstallDiscoverFetchHookForTest(): void {
   discoverFetchInstalled = false;
   discoverHookEnabled = false;
   discoverHookFailureReported = false;
+  activeCleanupMaxRemainingByGuid = null;
   discoverToken++;
   cancelDiscoverPending();
 }
@@ -303,7 +329,11 @@ function installSetItemInterceptor(): void {
 
   const wrapper = function (key: string, value: string): void {
     nativeSetItem.call(localStorage, key, value);
-    if (key === INVENTORY_CACHE_KEY && discoverPending) {
+    // Собственная запись updateInventoryCache не должна гасить ожидание записи игры.
+    if (key !== INVENTORY_CACHE_KEY || isInternalInventoryCacheWrite()) return;
+    if (discoverPending) {
+      // Новый лут от параллельного discover может законно увеличить item.a выше прошлого остатка.
+      activeCleanupMaxRemainingByGuid?.clear();
       cancelDiscoverPending();
       /*
        * Запускаем очистку в следующей микротаске, чтобы игра завершила
@@ -313,6 +343,15 @@ function installSetItemInterceptor(): void {
         if (!discoverHookEnabled) return;
         void runCleanup();
       });
+      return;
+    }
+    if (activeCleanupMaxRemainingByGuid !== null && activeCleanupMaxRemainingByGuid.size > 0) {
+      /*
+       * Сразу зажимаем запоздавший снимок параллельного запроса игры (POST /api/marks
+       * из карточки точки, POST /api/attack2), чтобы откат не остался в кэше при сбое
+       * следующей группы DELETE и не исказил базу для следующего doDiscovery.
+       */
+      updateInventoryCache([], activeCleanupMaxRemainingByGuid);
     }
   };
 
