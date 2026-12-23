@@ -16,18 +16,22 @@ type FlagMask = 1 | 2 | 3;
 
 export const INVENTORY_CACHE_KEY = 'inventory-cache';
 
-/** Читает и парсит inventory-cache из localStorage. Возвращает пустой массив при ошибке. */
-export function readInventoryCache(): unknown[] {
+/** Читает массив inventory-cache из localStorage или возвращает null при отсутствии и ошибке парсинга. */
+export function readValidatedInventoryCache(): unknown[] | null {
   const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
-  if (!raw) return [];
+  if (!raw) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return [];
+    return null;
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed;
+  return Array.isArray(parsed) ? parsed : null;
+}
+
+/** Читает и парсит inventory-cache из localStorage. Возвращает пустой массив при ошибке. */
+export function readInventoryCache(): unknown[] {
+  return readValidatedInventoryCache() ?? [];
 }
 
 /** Возвращает ключи (refs) из inventory-cache с базовыми полями. */

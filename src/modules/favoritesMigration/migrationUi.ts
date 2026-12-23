@@ -2,7 +2,7 @@ import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
   isReferenceProtectionBlocked,
   readFullInventoryReferences,
-  readInventoryCache,
+  readValidatedInventoryCache,
 } from '../../core/inventoryCache';
 import { getFavoritesMigrationBlockedMessage } from '../../core/inventoryDeletion';
 import { t } from '../../core/l10n';
@@ -550,7 +550,8 @@ async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<
     showToast(getFavoritesMigrationBlockedMessage('version'), { type: 'error' });
     return;
   }
-  if (isReferenceProtectionBlocked(readInventoryCache())) {
+  const cache = readValidatedInventoryCache();
+  if (cache === null || isReferenceProtectionBlocked(cache)) {
     showToast(getFavoritesMigrationBlockedMessage('protection'), { type: 'error' });
     return;
   }

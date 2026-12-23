@@ -4,8 +4,9 @@ import {
   INVENTORY_CACHE_KEY,
   areReferenceStacksDeletable,
   buildProtectedPointGuids,
-  isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
   readInventoryCache,
+  readValidatedInventoryCache,
 } from '../../core/inventoryCache';
 import {
   DELETABLE_INVENTORY_TYPES,
@@ -75,8 +76,8 @@ function filterMidFlightReferences(
   entries: readonly IDeletionEntry[],
   referencePointLimit?: number,
 ): IDeletionEntry[] {
-  const freshCache = readInventoryCache();
-  if (!isProtectionFlagSupportAvailable(freshCache)) {
+  const freshCache = readValidatedInventoryCache();
+  if (freshCache === null || isReferenceProtectionBlocked(freshCache)) {
     throw new InventoryDeletionBlockedError('protection');
   }
 

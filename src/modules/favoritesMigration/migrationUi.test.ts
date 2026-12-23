@@ -385,6 +385,63 @@ describe('migrationUi: runFlow lock-migration-done при пустом toSend', 
     alertSpy.mockRestore();
   });
 
+  test.each([
+    { label: 'отсутствующий ключ inventory-cache', rawValue: null },
+    { label: 'невалидный JSON', rawValue: '{broken' },
+    { label: 'не-массив JSON', rawValue: JSON.stringify({ items: [] }) },
+  ])(
+    'блокирует перенос в заблокированное при ошибке чтения кэша ($label), сохраняя защиту старого избранного',
+    async ({ rawValue }) => {
+      await seedFavorites([
+        { guid: 'legacy-1', cooldown: null },
+        { guid: 'legacy-2', cooldown: null },
+      ]);
+      await loadFavorites();
+      if (rawValue === null) {
+        localStorage.removeItem('inventory-cache');
+      } else {
+        localStorage.setItem('inventory-cache', rawValue);
+      }
+      expect(isLockMigrationDone()).toBe(false);
+
+      const alertSpy = jest.spyOn(window, 'alert').mockImplementation();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      const fetchMock = jest.fn();
+      const originalFetch = window.fetch;
+      Object.defineProperty(window, 'fetch', {
+        value: fetchMock,
+        writable: true,
+        configurable: true,
+      });
+      const panel = openMigrationPanel();
+      const lockButton = panel.querySelector<HTMLButtonElement>(
+        '.svp-migration-action[data-flag="locked"]',
+      );
+      if (!lockButton) throw new Error('locked button missing');
+
+      try {
+        lockButton.click();
+
+        expect(isLockMigrationDone()).toBe(false);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(alertSpy).not.toHaveBeenCalled();
+        expect(lockButton.disabled).toBe(false);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Favorites migration unavailable: could not verify lock and favorite protection.',
+          { type: 'error' },
+        );
+      } finally {
+        Object.defineProperty(window, 'fetch', {
+          value: originalFetch,
+          writable: true,
+          configurable: true,
+        });
+        showToastSpy.mockRestore();
+        alertSpy.mockRestore();
+      }
+    },
+  );
+
   test('alreadyApplied > 0, withoutKeys = 0: флаг ставится (старая ветка)', async () => {
     await seedFavorites([{ guid: 'p1', cooldown: null }]);
     await loadFavorites();

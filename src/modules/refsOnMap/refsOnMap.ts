@@ -16,8 +16,10 @@ import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
   readFullInventoryReferences,
   readInventoryCache,
+  readValidatedInventoryCache,
   INVENTORY_CACHE_KEY,
 } from '../../core/inventoryCache';
 import {
@@ -1632,8 +1634,8 @@ async function handleDeleteClick(): Promise<void> {
       showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
       return;
     }
-    const freshCache = readInventoryCache();
-    if (!isProtectionFlagSupportAvailable(freshCache)) {
+    const freshCache = readValidatedInventoryCache();
+    if (freshCache === null || isReferenceProtectionBlocked(freshCache)) {
       showKeyDeletionUnavailable();
       return;
     }

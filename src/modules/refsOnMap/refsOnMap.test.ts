@@ -1531,6 +1531,64 @@ describe('refsOnMap lock protection', () => {
     }
   });
 
+  test.each([
+    { label: 'пустой массив []', freshCache: JSON.stringify([]) },
+    {
+      label: 'инвентарь без ключей (только ядро)',
+      freshCache: JSON.stringify([{ g: 'core-1', t: 1, l: 1, a: 5 }]),
+    },
+  ])(
+    'исчезновение последнего ключа при валидном инвентаре ($label) показывает нейтральный тост, а не ошибку защиты',
+    async ({ freshCache }) => {
+      const initialCache = JSON.stringify([openKeys]);
+      const [openFeature] = await openMapWithKeys(initialCache);
+      const trash = selectKeyFeature(openFeature);
+      window.confirm = jest.fn(() => {
+        localStorage.setItem('inventory-cache', freshCache);
+        return true;
+      });
+      const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(showToastSpy).toHaveBeenCalledTimes(1);
+        expect(showToastSpy).toHaveBeenCalledWith('Selected keys are no longer in inventory.');
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test('повреждение inventory-cache во время confirm блокирует удаление с тостом ошибки защиты', async () => {
+    const initialCache = JSON.stringify([openKeys]);
+    const [openFeature] = await openMapWithKeys(initialCache);
+    const trash = selectKeyFeature(openFeature);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', '{broken-json');
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+    const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+    try {
+      trash.click();
+      await flushAsync();
+
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        'Key deletion disabled: could not verify lock and favorite protection.',
+        { type: 'error' },
+      );
+    } finally {
+      showToastSpy.mockRestore();
+    }
+  });
+
   test('исчезновение одной из выбранных стопок во время confirm не отменяет удаление второй точки', async () => {
     const initialCache = JSON.stringify([openKeys, otherKeys]);
     const features = await openMapWithKeys(initialCache);

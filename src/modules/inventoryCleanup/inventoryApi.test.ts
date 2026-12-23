@@ -248,6 +248,52 @@ describe('deleteInventoryItems', () => {
     expect(onGroupDeleted).toHaveBeenCalledTimes(1);
   });
 
+  test('пропускает запрос ключей без ошибки защиты, если последний ключ исчез из валидного кэша во время удаления ядер, но блокирует при повреждённом кэше', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 2, f: null }]),
+    );
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'core', t: 1, l: 1, a: 3 }]));
+        return Promise.resolve({ count: { total: 95 } });
+      },
+    });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted, referencePointLimit: 0 },
+    );
+
+    expect(result).toEqual({ total: 95 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 2, f: null }]),
+    );
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', '{broken');
+        return Promise.resolve({ count: { total: 94 } });
+      },
+    });
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toMatchObject({ reason: 'protection' });
+  });
+
   test('sends DELETE request with correct headers and body', async () => {
     mockFetchSuccess(95);
 

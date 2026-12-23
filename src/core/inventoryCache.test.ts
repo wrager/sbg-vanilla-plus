@@ -1,6 +1,7 @@
 import {
   INVENTORY_CACHE_KEY,
   readInventoryCache,
+  readValidatedInventoryCache,
   readInventoryReferences,
   readFullInventoryReferences,
   areReferenceStacksDeletable,
@@ -48,6 +49,31 @@ describe('readInventoryCache', () => {
   it('returns empty array for empty string', () => {
     localStorage.setItem(INVENTORY_CACHE_KEY, '');
     expect(readInventoryCache()).toEqual([]);
+  });
+});
+
+describe('readValidatedInventoryCache', () => {
+  it('returns null when key is missing or empty', () => {
+    expect(readValidatedInventoryCache()).toBeNull();
+    localStorage.setItem(INVENTORY_CACHE_KEY, '');
+    expect(readValidatedInventoryCache()).toBeNull();
+  });
+
+  it('returns null for invalid JSON or non-array values', () => {
+    localStorage.setItem(INVENTORY_CACHE_KEY, '{broken');
+    expect(readValidatedInventoryCache()).toBeNull();
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify({ items: [] }));
+    expect(readValidatedInventoryCache()).toBeNull();
+    localStorage.setItem(INVENTORY_CACHE_KEY, 'null');
+    expect(readValidatedInventoryCache()).toBeNull();
+  });
+
+  it('returns array for valid empty and non-empty JSON arrays', () => {
+    localStorage.setItem(INVENTORY_CACHE_KEY, '[]');
+    expect(readValidatedInventoryCache()).toEqual([]);
+    const items = [{ g: 'c1', t: 1, l: 1, a: 2 }];
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(items));
+    expect(readValidatedInventoryCache()).toEqual(items);
   });
 });
 

@@ -1283,4 +1283,51 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
       fetchSpy.mockRestore();
     }
   });
+
+  test('исчезновение последнего ключа во время загрузки команд при валидном пустом кэше не показывает ложную ошибку защиты', async () => {
+    setSlowSettings();
+    setPlayerTeam(1);
+    setLockMigrationDone();
+    localStorage.setItem('auth', 'test-token');
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'point-1', a: 8, f: null }]),
+    );
+    makeBar();
+    await loadFavoritesForTest();
+
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const fetchSpy = jest.spyOn(window, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/point')) {
+        localStorage.setItem('inventory-cache', '[]');
+        return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const showToastSpy = jest.spyOn(toast, 'showToast').mockImplementation();
+    try {
+      installSlowRefsDelete();
+      const button = getButton();
+      if (!button) throw new Error('button missing');
+      button.click();
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+
+      const deleteCalls = fetchSpy.mock.calls.filter((args) => args[1]?.method === 'DELETE');
+      expect(deleteCalls).toHaveLength(0);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/No keys to delete|Нет ключей для удаления/),
+        { duration: 5000 },
+      );
+    } finally {
+      showToastSpy.mockRestore();
+      confirmSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
 });

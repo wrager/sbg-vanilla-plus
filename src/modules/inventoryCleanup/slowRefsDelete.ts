@@ -8,7 +8,9 @@ import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
   readInventoryCache,
+  readValidatedInventoryCache,
 } from '../../core/inventoryCache';
 import {
   getKeyDeletionBlockedMessage,
@@ -332,8 +334,8 @@ async function runSlowDelete(): Promise<void> {
       showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
       return;
     }
-    const freshCache = readInventoryCache();
-    if (!isProtectionFlagSupportAvailable(freshCache)) {
+    const freshCache = readValidatedInventoryCache();
+    if (freshCache === null || isReferenceProtectionBlocked(freshCache)) {
       progress.close();
       showKeyDeletionUnavailable();
       return;
