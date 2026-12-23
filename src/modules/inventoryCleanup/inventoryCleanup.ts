@@ -140,10 +140,10 @@ async function runCleanupImpl(): Promise<void> {
     await deleteInventoryItems(deletions, {
       onGroupDeleted: (deletedGroup, total) => {
         confirmedDeletions.push(...deletedGroup);
-        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         if (total >= 0) {
           updateDomInventoryCount(total);
         }
+        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         const referencePointGuids = collectRefPointGuids(deletedGroup);
         if (referencePointGuids.length > 0) {
           updatePointRefCount();

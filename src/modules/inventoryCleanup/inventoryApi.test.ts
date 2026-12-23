@@ -1,5 +1,10 @@
 import type { IDeletionEntry } from './cleanupCalculator';
-import { deleteInventoryItems, updateInventoryCache, updatePointRefCount } from './inventoryApi';
+import {
+  deleteInventoryItems,
+  isInternalInventoryCacheWrite,
+  updateInventoryCache,
+  updatePointRefCount,
+} from './inventoryApi';
 
 const AUTH_TOKEN = 'test-token-123';
 
@@ -751,6 +756,22 @@ describe('updateInventoryCache', () => {
     expect(setItemSpy).not.toHaveBeenCalled();
     expect(localStorage.getItem('inventory-cache')).toBe(updatedWithoutRollback);
     setItemSpy.mockRestore();
+  });
+
+  test('resets isInternalInventoryCacheWrite and rethrows when localStorage.setItem throws', () => {
+    setCache([{ g: 'c5', t: 1, l: 5, a: 15 }]);
+    const setItemSpy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    try {
+      expect(() => {
+        updateInventoryCache([{ guid: 'c5', type: 1, level: 5, amount: 5 }]);
+      }).toThrow('QuotaExceededError');
+      expect(isInternalInventoryCacheWrite()).toBe(false);
+    } finally {
+      setItemSpy.mockRestore();
+    }
   });
 });
 
