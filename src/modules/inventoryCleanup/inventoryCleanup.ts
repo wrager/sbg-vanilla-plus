@@ -191,10 +191,10 @@ async function runCleanupImpl(): Promise<void> {
     await deleteInventoryItems(deletions, {
       onGroupDeleted: (deletedGroup, total) => {
         confirmedDeletions.push(...deletedGroup);
-        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         if (total >= 0) {
           updateDomInventoryCount(total);
         }
+        updateInventoryCache(deletedGroup, appliedMaxRemainingByGuid);
         const referencePointGuids = collectRefPointGuids(deletedGroup);
         if (referencePointGuids.length > 0) {
           updatePointRefCount();
@@ -402,7 +402,8 @@ function installSetItemInterceptor(): void {
   const wrapper = function (key: string, value: string): void {
     nativeSetItem.call(localStorage, key, value);
     // Собственная запись updateInventoryCache не должна гасить ожидание записи игры.
-    if (key === INVENTORY_CACHE_KEY && discoverPending && !isInternalInventoryCacheWrite()) {
+    if (key !== INVENTORY_CACHE_KEY || isInternalInventoryCacheWrite()) return;
+    if (discoverPending) {
       // Новый лут от параллельного discover может законно увеличить item.a выше прошлого остатка.
       activeCleanupMaxRemainingByGuid?.clear();
       cancelDiscoverPending();
@@ -414,6 +415,15 @@ function installSetItemInterceptor(): void {
         if (!discoverHookEnabled) return;
         void runCleanup();
       });
+      return;
+    }
+    if (activeCleanupMaxRemainingByGuid !== null && activeCleanupMaxRemainingByGuid.size > 0) {
+      /*
+       * Сразу зажимаем запоздавший снимок параллельного запроса игры (POST /api/marks
+       * из карточки точки, POST /api/attack2), чтобы откат не остался в кэше при сбое
+       * следующей группы DELETE и не исказил базу для следующего doDiscovery.
+       */
+      updateInventoryCache([], activeCleanupMaxRemainingByGuid);
     }
   };
 

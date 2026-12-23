@@ -2,6 +2,7 @@ import type { IDeletionEntry } from './cleanupCalculator';
 import {
   deleteInventoryItems,
   InventoryDeletionBlockedError,
+  isInternalInventoryCacheWrite,
   updateInventoryCache,
   updatePointRefCount,
 } from './inventoryApi';
@@ -847,6 +848,48 @@ describe('updateInventoryCache', () => {
       { g: 'k1', t: 2, l: 4, a: 4 },
       { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
     ]);
+  });
+
+  test('does not rewrite localStorage on empty deletions when no item exceeds appliedMaxRemainingByGuid', () => {
+    const appliedMaxRemainingByGuid = new Map<string, number>();
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 1, f: 0 },
+      ]),
+    );
+
+    updateInventoryCache([{ guid: 'c5', type: 1, level: 5, amount: 5 }], appliedMaxRemainingByGuid);
+
+    const updatedWithoutRollback = JSON.stringify([
+      { g: 'c5', t: 1, l: 5, a: 10 },
+      { g: 'r1', t: 3, l: 'p1', a: 1, f: 1 },
+    ]);
+    localStorage.setItem('inventory-cache', updatedWithoutRollback);
+
+    const setItemSpy = jest.spyOn(Storage.prototype, 'setItem');
+    updateInventoryCache([], appliedMaxRemainingByGuid);
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem('inventory-cache')).toBe(updatedWithoutRollback);
+    setItemSpy.mockRestore();
+  });
+
+  test('resets isInternalInventoryCacheWrite and rethrows when localStorage.setItem throws', () => {
+    setCache([{ g: 'c5', t: 1, l: 5, a: 15 }]);
+    const setItemSpy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    try {
+      expect(() => {
+        updateInventoryCache([{ guid: 'c5', type: 1, level: 5, amount: 5 }]);
+      }).toThrow('QuotaExceededError');
+      expect(isInternalInventoryCacheWrite()).toBe(false);
+    } finally {
+      setItemSpy.mockRestore();
+    }
   });
 });
 

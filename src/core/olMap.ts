@@ -179,6 +179,7 @@ interface IOlGlobal {
   interaction?: {
     DoubleClickZoom?: new () => IOlInteraction;
     DragPan?: new () => IOlInteraction;
+    PinchRotate?: new () => IOlInteraction;
     Draw?: new (opts: Record<string, unknown>) => IOlInteraction;
     Modify?: new (opts: Record<string, unknown>) => IOlInteraction;
     Snap?: new (opts: Record<string, unknown>) => IOlInteraction;
@@ -226,6 +227,34 @@ export function createDragPanControl(map: IOlMap): IDragPanControl {
   return {
     disable() {
       disabled = findDragPanInteractions(map);
+      for (const interaction of disabled) {
+        interaction.setActive(false);
+      }
+    },
+    restore() {
+      for (const interaction of disabled) {
+        interaction.setActive(true);
+      }
+      disabled = [];
+    },
+  };
+}
+
+export function isPinchRotate(interaction: IOlInteraction): boolean {
+  const PinchRotate = window.ol?.interaction?.PinchRotate;
+  return PinchRotate !== undefined && interaction instanceof PinchRotate;
+}
+
+export function findPinchRotateInteractions(map: IOlMap): IOlInteraction[] {
+  return map.getInteractions().getArray().filter(isPinchRotate);
+}
+
+/** Создаёт изолированный контроллер PinchRotate: выключает только активные интеракции и возвращает их. */
+export function createPinchRotateControl(map: IOlMap): IDragPanControl {
+  let disabled: IOlInteraction[] = [];
+  return {
+    disable() {
+      disabled = findPinchRotateInteractions(map).filter((interaction) => interaction.getActive());
       for (const interaction of disabled) {
         interaction.setActive(false);
       }
