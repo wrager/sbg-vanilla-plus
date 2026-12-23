@@ -111,8 +111,8 @@ function mockOl(): void {
       ) => IOlVectorSource,
     },
     layer: {
-      Vector: jest.fn().mockImplementation((opts: { source: IOlVectorSource }) => ({
-        get: () => undefined,
+      Vector: jest.fn().mockImplementation((opts: { source: IOlVectorSource; name?: string }) => ({
+        get: (key: string) => (key === 'name' ? opts.name : undefined),
         getSource: () => opts.source,
       })) as unknown as new (opts: Record<string, unknown>) => IOlLayer,
     },
@@ -544,5 +544,18 @@ describe('uninstall', () => {
     document.dispatchEvent(new CustomEvent(STAR_CENTER_CHANGED_EVENT));
 
     expect(map._addedLayers.length).toBe(0);
+  });
+
+  test('overlay-слой создается с именем svp-star-center-highlight для координации с другими модулями карты', async () => {
+    const map = makeMap();
+    const source = makeSource([makeFeature('center')]);
+    mapHolder.current = map;
+    sourceHolder.current = source;
+
+    installStarCenterHighlight();
+    await flushPromises();
+
+    expect(map._addedLayers).toHaveLength(1);
+    expect(map._addedLayers[0]?.get('name')).toBe('svp-star-center-highlight');
   });
 });

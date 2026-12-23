@@ -1,5 +1,5 @@
 import type { IOlFeature, IOlInteraction, IOlLayer, IOlMap, IOlView } from './olMap';
-import { createDragPanControl, findLayerByName } from './olMap';
+import { createDragPanControl, createPinchRotateControl, findLayerByName } from './olMap';
 
 function createFakeView(): IOlView {
   return {
@@ -358,6 +358,58 @@ describe('createDragPanControl', () => {
     controlA.disable();
     controlB.restore(); // B hasn't disabled anything — no effect
     expect(dragPan.active).toBe(false);
+  });
+});
+
+describe('createPinchRotateControl', () => {
+  class FakePinchRotate implements IOlInteraction {
+    active: boolean;
+    constructor(initialActive = true) {
+      this.active = initialActive;
+    }
+    setActive(value: boolean): void {
+      this.active = value;
+    }
+    getActive(): boolean {
+      return this.active;
+    }
+  }
+
+  function makeMapWithPinchRotate(interactions: IOlInteraction[]): IOlMap {
+    window.ol = {
+      Map: { prototype: { getView: jest.fn() } },
+      interaction: {
+        PinchRotate: FakePinchRotate,
+      },
+    };
+    return {
+      getView: createFakeView,
+      getSize: () => [800, 600],
+      getLayers: () => ({ getArray: () => [] }),
+      getInteractions: () => ({ getArray: () => interactions }),
+      addLayer: jest.fn(),
+      removeLayer: jest.fn(),
+      updateSize: jest.fn(),
+    };
+  }
+
+  afterEach(() => {
+    delete window.ol;
+  });
+
+  test('disable выключает только активные PinchRotate, а restore возвращает их', () => {
+    const activePinch = new FakePinchRotate(true);
+    const inactivePinch = new FakePinchRotate(false);
+    const map = makeMapWithPinchRotate([activePinch, inactivePinch]);
+    const control = createPinchRotateControl(map);
+
+    control.disable();
+    expect(activePinch.active).toBe(false);
+    expect(inactivePinch.active).toBe(false);
+
+    control.restore();
+    expect(activePinch.active).toBe(true);
+    expect(inactivePinch.active).toBe(false);
   });
 });
 

@@ -7,6 +7,21 @@
   cursor: pointer;
 }
 
+/*
+ * Скрытие контролов карты на время просмотра ключей (.ol-zoom намеренно оставлен
+ * для масштабирования карты). Используется класс на body вместо inline-style,
+ * чтобы новые .svp-ol-stack-item из MutationObserver в core/olControlStack
+ * скрывались автоматически. Специфичность (0,2,1) перебивает игровые правила (0,1,0).
+ */
+body.svp-refs-on-map-viewer-open .ol-rotate,
+body.svp-refs-on-map-viewer-open .ol-scale-line,
+body.svp-refs-on-map-viewer-open .ol-attribution,
+body.svp-refs-on-map-viewer-open .region-picker,
+body.svp-refs-on-map-viewer-open .svp-ol-stack-item,
+body.svp-refs-on-map-viewer-open .svp-draw-tools-toolbar {
+  display: none;
+}
+
 .svp-refs-on-map-close {
   position: fixed;
   bottom: 8px;
@@ -26,8 +41,10 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  align-items: stretch;
+  align-items: flex-end;
   max-width: calc(100vw - 16px);
+  /* Прозрачная область контейнера при широкой сводке не должна перекрывать [x] и карту. */
+  pointer-events: none;
 }
 
 .svp-refs-on-map-trash {
@@ -35,6 +52,7 @@
   border: none;
   border-radius: 3px;
   font-weight: bold;
+  pointer-events: auto;
 }
 
 .svp-refs-on-map-trash:disabled {
@@ -89,6 +107,7 @@
   border: none;
   border-radius: 3px;
   font-weight: bold;
+  pointer-events: auto;
 }
 
 .svp-refs-on-map-mode {
@@ -102,6 +121,7 @@
   flex-direction: column;
   gap: 4px;
   user-select: none;
+  pointer-events: auto;
 }
 
 .svp-refs-on-map-mode__option {
