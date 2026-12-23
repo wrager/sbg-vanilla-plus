@@ -1828,6 +1828,41 @@ describe('inventoryCleanup module', () => {
       return parsed;
     }
 
+    function parseDeleteCallBody(call: unknown[]): unknown {
+      const init = call[1];
+      if (typeof init !== 'object' || init === null || !('body' in init)) return null;
+      if (typeof init.body !== 'string') return null;
+      const parsed: unknown = JSON.parse(init.body);
+      return parsed;
+    }
+
+    function appendLootToCacheSnapshot(
+      loot: readonly { g: string; t: number; l: number; a: number }[],
+    ): unknown[] {
+      const current = readRawInventoryCache();
+      if (!isUnknownArray(current)) throw new Error('expected array cache');
+      const next = current.map((entry) =>
+        typeof entry === 'object' && entry !== null ? { ...entry } : entry,
+      );
+      for (const dropped of loot) {
+        const existing = next.find(
+          (entry): entry is { g: string; a: number } =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            'g' in entry &&
+            entry.g === dropped.g &&
+            'a' in entry &&
+            typeof entry.a === 'number',
+        );
+        if (existing) {
+          existing.a += dropped.a;
+        } else {
+          next.push({ ...dropped });
+        }
+      }
+      return next;
+    }
+
     beforeEach(() => {
       consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
       consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
@@ -2238,6 +2273,188 @@ describe('inventoryCleanup module', () => {
       await simulateDiscoverAndCacheWrite();
       await flushPromises();
       expect(inventoryDeleteCalls()).toHaveLength(2);
+    });
+
+    test('при частичном сбое HTTP 429 после записи старого снимка игры сохраняет списание первой группы и новую отметку без повторного удаления', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2945 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          const total = inventoryCallIndex === 3 ? 2940 : 2939;
+          return Promise.resolve(makeJsonResponse({ count: { total } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      const { invElement } = setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 2;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ error: 'rate limited' }, 429));
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+      expect(invElement.textContent).toBe('2945');
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Частичная очистка (5): Co5 ×5. Ошибка: HTTP 429', {
+        type: 'error',
+      });
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      const allDeleteCalls = inventoryDeleteCalls();
+      expect(allDeleteCalls).toHaveLength(4);
+      const secondRunBodies = allDeleteCalls.slice(2).map(parseDeleteCallBody);
+      expect(secondRunBodies).toEqual([
+        { tab: 2, selection: { k3: 5 } },
+        { tab: 3, selection: { r1: 1 } },
+      ]);
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 2, f: 0 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+    });
+
+    test('запись старого снимка игры перед параллельным новым изучением зажимается сразу и сохраняет реальный новый лут', async () => {
+      const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      const secondDiscoverLoot = [
+        { g: 'c1', t: 1, l: 1, a: 1 },
+        { g: 'c5', t: 1, l: 5, a: 1 },
+      ];
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return Promise.resolve(makeJsonResponse({ count: { total: 2945 } }));
+          }
+          if (inventoryCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              secondDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2941 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: secondDiscoverLoot }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.catalysers[3] = 10;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'k3', t: 2, l: 3, a: 15 },
+          { g: 'r2', t: 3, l: 'p2', a: 1, f: 0 },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(2);
+
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'k3', t: 2, l: 3, a: 15 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+      ]);
+
+      const secondDiscoverResponse = await window.fetch('/api/discover', {
+        method: 'post',
+        body: JSON.stringify({ guid: 'p2', wish: 0 }),
+      });
+      await secondDiscoverResponse.json();
+      simulateInventoryCacheWrite(appendLootToCacheSnapshot(secondDiscoverLoot));
+      await flushPromises();
+
+      if (!secondDeleteDeferred.resolve) throw new Error('secondDeleteDeferred was not assigned');
+      secondDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2942 } }));
+      await flushPromises();
+
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 11 },
+        { g: 'k3', t: 2, l: 3, a: 10 },
+        { g: 'r2', t: 3, l: 'p2', a: 1, f: 1 },
+        { g: 'c1', t: 1, l: 1, a: 1 },
+      ]);
+
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      const allDeleteCalls = inventoryDeleteCalls();
+      expect(allDeleteCalls).toHaveLength(3);
+      expect(parseDeleteCallBody(allDeleteCalls[2])).toEqual({
+        tab: 1,
+        selection: { c5: 1 },
+      });
     });
   });
 });

@@ -240,6 +240,7 @@ export function updateInventoryCache(
    * кэша до следующего полного обновления инвентаря.
    */
   const remaining: unknown[] = [];
+  let didChange = false;
   for (const item of parsed) {
     if (!isRecord(item) || typeof item.g !== 'string' || typeof item.a !== 'number') {
       remaining.push(item);
@@ -250,6 +251,9 @@ export function updateInventoryCache(
       seenDeletedGuids.add(item.g);
       const nextAmount = item.a - deletedAmount;
       appliedMaxRemainingByGuid?.set(item.g, Math.max(0, nextAmount));
+      if (nextAmount !== item.a || nextAmount <= 0) {
+        didChange = true;
+      }
       if (nextAmount > 0) {
         remaining.push({ ...item, a: nextAmount });
       }
@@ -263,9 +267,11 @@ export function updateInventoryCache(
     const maxRemaining = appliedMaxRemainingByGuid?.get(item.g);
     if (maxRemaining !== undefined) {
       if (maxRemaining <= 0) {
+        didChange = true;
         continue;
       }
       if (item.a > maxRemaining) {
+        didChange = true;
         remaining.push({ ...item, a: maxRemaining });
         continue;
       }
@@ -280,6 +286,8 @@ export function updateInventoryCache(
       }
     }
   }
+
+  if (!didChange) return;
 
   internalCacheWriteDepth++;
   try {
