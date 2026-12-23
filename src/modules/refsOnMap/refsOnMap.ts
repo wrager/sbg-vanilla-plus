@@ -2,8 +2,15 @@ import type { IFeatureModule } from '../../core/moduleRegistry';
 import { $, injectStyles, removeStyles } from '../../core/dom';
 import { isRecord } from '../../core/isRecord';
 import { t } from '../../core/l10n';
-import { getOlMap } from '../../core/olMap';
-import type { IOlFeature, IOlMap, IOlLayer, IOlMapEvent, IOlVectorSource } from '../../core/olMap';
+import { createPinchRotateControl, getOlMap } from '../../core/olMap';
+import type {
+  IDragPanControl,
+  IOlFeature,
+  IOlMap,
+  IOlLayer,
+  IOlMapEvent,
+  IOlVectorSource,
+} from '../../core/olMap';
 import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
@@ -36,6 +43,17 @@ import css from './styles.css?inline';
 const MODULE_ID = 'refsOnMap';
 const REFS_TAB_INDEX = '3';
 const GAME_LAYER_NAMES = ['points', 'lines', 'regions'];
+/*
+ * Векторные слои других модулей SVP, чья геометрия на карте путалась бы с
+ * кружками и выделением ключей.
+ */
+const HIDDEN_SVP_LAYER_NAMES = ['svp-draw-tools', 'svp-star-center-highlight'];
+/*
+ * Класс на body включает CSS-правила скрытия контролов карты в styles.css, чтобы
+ * элементы стека из MutationObserver в core/olControlStack скрывались без подписки
+ * на DOM-мутации в этом модуле.
+ */
+const VIEWER_BODY_CLASS = 'svp-refs-on-map-viewer-open';
 const TEAM_BATCH_SIZE = 5;
 const TEAM_BATCH_DELAY_MS = 100;
 const AMOUNT_ZOOM = 15;
@@ -301,6 +319,17 @@ let beforeOpenFollow: string | null = null;
 // безусловно добавляет .hidden, и без сохранения prior state restoreGameUi
 // не знает, надо ли отнимать класс.
 let beforeOpenInventoryHidden = false;
+let beforeOpenRegionPickerActive = false;
+let layersHiddenByViewer: IOlLayer[] = [];
+let pinchRotateControl: IDragPanControl | null = null;
+/*
+ * Начался ли последний pointerdown вне bottomStack. OpenLayers вызывает
+ * map.on('click') синхронно внутри pointerup раньше браузерного click: если под
+ * пальцем раскрылся или расширился bottomStack, завершающий click (detail > 0)
+ * прилетает уже в кнопку стека и отменяется в capture-фазе.
+ */
+let pointerDownOutsideBottomStack = false;
+let detachBottomStackPointerTracker: (() => void) | null = null;
 // Персистентный режим защиты своих ключей при массовом удалении. Сохраняется
 // в localStorage (svp_refsOnMap.ownTeamMode), переживает закрытие viewer'а и
 // перезагрузку страницы. До первого showViewer хранит дефолт keepOne. Реальное
@@ -1284,8 +1313,28 @@ function clearSelection(): void {
   updateSelectionUi();
 }
 
+function trackBottomStackPointerOrigin(): () => void {
+  pointerDownOutsideBottomStack = false;
+  const onPointerDown = (event: Event): void => {
+    const target = event.target;
+    pointerDownOutsideBottomStack =
+      bottomStack !== null && (!(target instanceof Node) || !bottomStack.contains(target));
+  };
+  document.addEventListener('pointerdown', onPointerDown, true);
+  return () => {
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    pointerDownOutsideBottomStack = false;
+  };
+}
+
+function suppressOrphanBottomStackClick(event: MouseEvent): void {
+  if (!pointerDownOutsideBottomStack || event.detail === 0) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
 function handleMapClick(event: IOlMapEvent): void {
-  if (!olMap?.forEachFeatureAtPixel) return;
+  if (!olMap?.forEachFeatureAtPixel || !refsSource) return;
   // При перекрытии точек под пикселем клик ВЫБИРАЕТ все, никогда
   // не снимает. Раньше каждая фича toggle'илась независимо, и две
   // перекрывающихся точки переключались "в разные стороны". Снять
@@ -1890,11 +1939,23 @@ function resetTeamLoadState(): void {
 
 function setGameLayersVisible(visible: boolean): void {
   if (!olMap) return;
+  if (visible) {
+    for (const layer of layersHiddenByViewer) {
+      layer.setVisible?.(true);
+    }
+    layersHiddenByViewer = [];
+    return;
+  }
+  layersHiddenByViewer = [];
   for (const layer of olMap.getLayers().getArray()) {
     const name = layer.get('name');
-    if (typeof name === 'string' && GAME_LAYER_NAMES.some((n) => name.startsWith(n))) {
-      layer.setVisible?.(visible);
-    }
+    if (typeof name !== 'string') continue;
+    const isGameLayer = GAME_LAYER_NAMES.some((prefix) => name.startsWith(prefix));
+    const isHiddenSvpLayer = HIDDEN_SVP_LAYER_NAMES.includes(name);
+    if (!isGameLayer && !isHiddenSvpLayer) continue;
+    if (layer.getVisible?.() === false) continue;
+    layer.setVisible?.(false);
+    layersHiddenByViewer.push(layer);
   }
 }
 
@@ -1908,8 +1969,11 @@ function restoreFollowMode(): void {
   if (beforeOpenFollow === null) {
     // До showViewer ключ 'follow' отсутствовал. disableFollowMode записал
     // 'false', что для будущих сессий выглядит как явный выбор игрока.
-    // Восстанавливаем исходное состояние через removeItem.
+    // Восстанавливаем исходное состояние через removeItem и включаем флажок
+    // (при отсутствующем ключе игра считает слежение включённым).
     localStorage.removeItem('follow');
+    const checkbox = document.querySelector('#toggle-follow');
+    if (checkbox instanceof HTMLInputElement) checkbox.checked = true;
   } else if (beforeOpenFollow !== 'false') {
     localStorage.setItem('follow', beforeOpenFollow);
     const checkbox = document.querySelector('#toggle-follow');
@@ -1939,6 +2003,27 @@ function hideGameUi(): void {
 
   const layers = document.getElementById('layers');
   if (layers instanceof HTMLElement) layers.style.display = 'none';
+
+  /*
+   * При активном .region-picker игровой map.on('click') показывает тост подсчёта
+   * регионов на каждый тап даже при скрытом слое regions, а сама кнопка в viewer
+   * скрыта через CSS. Временно выключаем режим штатным кликом и возвращаем при выходе.
+   */
+  const regionPicker = $('.region-picker');
+  beforeOpenRegionPickerActive =
+    regionPicker instanceof HTMLElement && regionPicker.classList.contains('active');
+  if (beforeOpenRegionPickerActive && regionPicker instanceof HTMLElement) {
+    regionPicker.click();
+  }
+
+  const drawToolsClose = $(
+    '.svp-draw-tools-toolbar.svp-draw-tools-toolbar-open .svp-draw-tools-close-button',
+  );
+  if (drawToolsClose instanceof HTMLElement) {
+    drawToolsClose.click();
+  }
+
+  document.body.classList.add(VIEWER_BODY_CLASS);
 }
 
 function restoreGameUi(): void {
@@ -1961,6 +2046,16 @@ function restoreGameUi(): void {
 
   const layers = document.getElementById('layers');
   if (layers instanceof HTMLElement) layers.style.display = '';
+
+  document.body.classList.remove(VIEWER_BODY_CLASS);
+
+  if (beforeOpenRegionPickerActive) {
+    beforeOpenRegionPickerActive = false;
+    const regionPicker = $('.region-picker');
+    if (regionPicker instanceof HTMLElement && !regionPicker.classList.contains('active')) {
+      regionPicker.click();
+    }
+  }
 }
 
 // ── viewer ───────────────────────────────────────────────────────────────────
@@ -1998,6 +2093,8 @@ function showViewer(): void {
 
   disableFollowMode();
   view.setRotation(0);
+  pinchRotateControl = createPinchRotateControl(olMap);
+  pinchRotateControl.disable();
   hideGameUi();
   setGameLayersVisible(false);
 
@@ -2068,6 +2165,9 @@ function showViewer(): void {
   // флаг inviewHookEnabled.
   inviewHookEnabled = true;
 
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = trackBottomStackPointerOrigin();
+
   mapClickHandler = handleMapClick;
   olMap.on?.('click', mapClickHandler);
 
@@ -2097,6 +2197,8 @@ function hideViewer(): void {
   // перечитает её через loadRefsOnMapSettings.
   hideProgress();
   resetTeamLoadState();
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   // teamCache очищается между сессиями viewer: точка могла быть перекапчурена
   // другой командой, пока viewer был закрыт. Повторный showViewer загрузит
   // команды заново через /inview-hook и active pull. Цена - повторные fetch
@@ -2119,6 +2221,8 @@ function hideViewer(): void {
   updateSelectionUi();
 
   setGameLayersVisible(true);
+  pinchRotateControl?.restore();
+  pinchRotateControl = null;
   restoreGameUi();
 
   if (closeButton) closeButton.style.display = 'none';
@@ -2450,6 +2554,7 @@ export const refsOnMap: IFeatureModule = {
           bottomStack = document.createElement('div');
           bottomStack.className = 'svp-refs-on-map-bottom-stack';
           bottomStack.style.display = 'none';
+          bottomStack.addEventListener('click', suppressOrphanBottomStackClick, true);
           document.body.appendChild(bottomStack);
 
           trashButton = createTrashButton(() => {
@@ -2528,6 +2633,11 @@ function cleanupEnableSideEffects(): void {
   inviewHookEnabled = false;
   ownTeamMode = 'keepOne';
   viewMoveHandler = null;
+  layersHiddenByViewer = [];
+  pinchRotateControl = null;
+  beforeOpenRegionPickerActive = false;
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   resetTeamLoadState();
 
   if (olMap && refsLayer) {
@@ -2588,6 +2698,7 @@ function cleanupEnableSideEffects(): void {
   selectionInfoToDeleteRow = null;
 
   if (bottomStack) {
+    bottomStack.removeEventListener('click', suppressOrphanBottomStackClick, true);
     bottomStack.remove();
     bottomStack = null;
   }
