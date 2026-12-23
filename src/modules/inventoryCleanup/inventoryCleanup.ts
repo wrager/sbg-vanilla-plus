@@ -183,12 +183,18 @@ async function runCleanupImpl(): Promise<void> {
   const confirmedDeletions: IDeletionEntry[] = [];
   activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
 
+  const referencePointLimit =
+    limitsForRun.referencesMode === 'fast' && limitsForRun.referencesFastLimit >= 0
+      ? limitsForRun.referencesFastLimit
+      : undefined;
+
   try {
     /*
      * Обновляем кэш и UI по мере удаления каждой группы: при сбое следующего
      * DELETE уже удалённые предметы не останутся в локальном кэше.
      */
     await deleteInventoryItems(deletions, {
+      referencePointLimit,
       onGroupDeleted: (deletedGroup, total) => {
         confirmedDeletions.push(...deletedGroup);
         if (total >= 0) {

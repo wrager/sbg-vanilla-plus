@@ -152,6 +152,102 @@ describe('deleteInventoryItems', () => {
     expect(onGroupDeleted).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    { remainingAmount: 4, expectedDeleted: 1 },
+    { remainingAmount: 3, expectedDeleted: 0 },
+    { remainingAmount: 1, expectedDeleted: 0 },
+    { remainingAmount: 6, expectedDeleted: 2 },
+  ])(
+    'пересчитывает избыток ключей точки перед запросом ключей (осталось $remainingAmount при лимите 3 -> удалить $expectedDeleted)',
+    async ({ remainingAmount, expectedDeleted }) => {
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 5, f: null }]),
+      );
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => {
+            localStorage.setItem(
+              'inventory-cache',
+              JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: remainingAmount, f: null }]),
+            );
+            return Promise.resolve({ count: { total: 95 } });
+          },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve({ count: { total: 95 - expectedDeleted } }),
+        });
+      const onGroupDeleted = jest.fn();
+
+      const result = await deleteInventoryItems(
+        [
+          { guid: 'core', type: 1, level: 1, amount: 1 },
+          { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+        ],
+        { onGroupDeleted, referencePointLimit: 3 },
+      );
+
+      if (expectedDeleted === 0) {
+        expect(result).toEqual({ total: 95 });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+      } else {
+        expect(result).toEqual({ total: 95 - expectedDeleted });
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        const calls = mockFetch.mock.calls as [string, { body: string }][];
+        expect(JSON.parse(calls[1][1].body)).toEqual({
+          tab: 3,
+          selection: { key: expectedDeleted },
+        });
+        expect(onGroupDeleted).toHaveBeenNthCalledWith(
+          2,
+          [{ guid: 'key', type: 3, level: null, amount: expectedDeleted, pointGuid: 'point-a' }],
+          95 - expectedDeleted,
+        );
+      }
+    },
+  );
+
+  test('учитывает расход второй стопки той же точки при повторном расчёте избытка ключей', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'key-1', t: 3, l: 'point-a', a: 2, f: null },
+        { g: 'key-2', t: 3, l: 'point-a', a: 3, f: null },
+      ]),
+    );
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => {
+          localStorage.setItem(
+            'inventory-cache',
+            JSON.stringify([{ g: 'key-1', t: 3, l: 'point-a', a: 2, f: null }]),
+          );
+          return Promise.resolve({ count: { total: 95 } });
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({ count: { total: 93 } }),
+      });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key-1', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted, referencePointLimit: 3 },
+    );
+
+    expect(result).toEqual({ total: 95 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+  });
+
   test('sends DELETE request with correct headers and body', async () => {
     mockFetchSuccess(95);
 

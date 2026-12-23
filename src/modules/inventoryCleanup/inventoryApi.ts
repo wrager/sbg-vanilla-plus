@@ -26,6 +26,7 @@ export interface IDeleteResult {
 
 interface IDeleteInventoryOptions {
   onGroupDeleted?: (deletedGroup: readonly IDeletionEntry[], total: number) => void;
+  referencePointLimit?: number;
 }
 
 function groupByType(deletions: readonly IDeletionEntry[]): Map<number, IDeletionEntry[]> {
@@ -70,7 +71,10 @@ function collectExpectedReferencePoints(entries: readonly IDeletionEntry[]): Map
   return pointGuids;
 }
 
-function filterMidFlightReferences(entries: readonly IDeletionEntry[]): IDeletionEntry[] {
+function filterMidFlightReferences(
+  entries: readonly IDeletionEntry[],
+  referencePointLimit?: number,
+): IDeletionEntry[] {
   const freshCache = readInventoryCache();
   if (!isProtectionFlagSupportAvailable(freshCache)) {
     throw new InventoryDeletionBlockedError('protection');
@@ -79,9 +83,30 @@ function filterMidFlightReferences(entries: readonly IDeletionEntry[]): IDeletio
   collectExpectedReferencePoints(entries);
   const freshProtected = buildProtectedPointGuids(freshCache);
   const freshRefsByGuid = new Map<string, IInventoryReference | 'duplicate'>();
+  const freshTotalsByPoint = new Map<string, number>();
   for (const item of freshCache) {
     if (!isInventoryReference(item)) continue;
     freshRefsByGuid.set(item.g, freshRefsByGuid.has(item.g) ? 'duplicate' : item);
+    if (item.a > 0) {
+      freshTotalsByPoint.set(item.l, (freshTotalsByPoint.get(item.l) ?? 0) + item.a);
+    }
+  }
+
+  const remainingQuotaByPoint = new Map<string, number>();
+  if (referencePointLimit !== undefined && referencePointLimit >= 0) {
+    const plannedByPoint = new Map<string, number>();
+    for (const entry of entries) {
+      if (entry.pointGuid === undefined) continue;
+      plannedByPoint.set(
+        entry.pointGuid,
+        (plannedByPoint.get(entry.pointGuid) ?? 0) + entry.amount,
+      );
+    }
+    for (const [pointGuid, plannedAmount] of plannedByPoint) {
+      const freshTotal = freshTotalsByPoint.get(pointGuid) ?? 0;
+      const freshExcess = Math.max(0, freshTotal - referencePointLimit);
+      remainingQuotaByPoint.set(pointGuid, Math.min(plannedAmount, freshExcess));
+    }
   }
 
   const activeEntries: IDeletionEntry[] = [];
@@ -100,9 +125,14 @@ function filterMidFlightReferences(entries: readonly IDeletionEntry[]): IDeletio
       continue;
     }
     const available = remainingAvailableByGuid.get(entry.guid) ?? ref.a;
-    const clampedAmount = Math.min(entry.amount, available);
+    const pointQuota =
+      entry.pointGuid !== undefined ? remainingQuotaByPoint.get(entry.pointGuid) : undefined;
+    const clampedAmount = Math.min(entry.amount, available, pointQuota ?? entry.amount);
     if (clampedAmount <= 0) continue;
     remainingAvailableByGuid.set(entry.guid, available - clampedAmount);
+    if (entry.pointGuid !== undefined && pointQuota !== undefined) {
+      remainingQuotaByPoint.set(entry.pointGuid, pointQuota - clampedAmount);
+    }
     activeEntries.push(
       clampedAmount === entry.amount ? entry : { ...entry, amount: clampedAmount },
     );
@@ -145,7 +175,7 @@ export async function deleteInventoryItems(
     if (type === ITEM_TYPE_REFERENCE) {
       // Пока сервер удалял предыдущие группы, игрок мог поставить замочек или потратить ключ.
       if (groupIndex > 0) {
-        activeEntries = filterMidFlightReferences(entries);
+        activeEntries = filterMidFlightReferences(entries, options?.referencePointLimit);
         if (activeEntries.length === 0) {
           groupIndex++;
           continue;

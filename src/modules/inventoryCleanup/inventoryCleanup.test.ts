@@ -2621,6 +2621,75 @@ describe('inventoryCleanup module', () => {
       expect(inventoryDeleteCalls()).toHaveLength(2);
     });
 
+    test('не удаляет ключи ниже лимита и учитывает в тосте только подтверждённые группы, если запас ключей уменьшился во время удаления ядер', async () => {
+      const firstDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return new Promise<Response>((resolve) => {
+              firstDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2943 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 3;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: null },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+
+      // Пока сервер удаляет ядра, игрок потратил один ключ на линию (осталось 4 при лимите 3).
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 4, f: null },
+      ]);
+
+      if (!firstDeleteDeferred.resolve) throw new Error('firstDeleteDeferred was not assigned');
+      firstDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2944 } }));
+      await flushPromises();
+
+      const calls = inventoryDeleteCalls();
+      expect(calls).toHaveLength(2);
+      expect(parseDeleteCallBody(calls[1])).toEqual({
+        tab: 3,
+        selection: { r1: 1 },
+      });
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: null },
+      ]);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (6): Co5 ×5, Ref ×1');
+    });
+
     test('при частичном сбое HTTP 429 после записи старого снимка игры сохраняет списание первой группы и новую отметку без повторного удаления', async () => {
       const secondDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
         resolve: null,
