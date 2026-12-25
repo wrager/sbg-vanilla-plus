@@ -1,5 +1,4 @@
-// Порядок от новой версии к старой: список идёт в описание userscript и в текст
-// confirm, где первой читается версия, под которую скрипт делается сейчас.
+// Порядок от новой версии к старой определяет, какая версия первой указана в описании userscript.
 export const SBG_COMPATIBLE_VERSIONS: readonly string[] = ['0.7.2'];
 
 // Сервер SBG ставит заголовок `x-sbg-version` на ответы обычных игровых
@@ -22,24 +21,47 @@ const VERSION_HEADER = 'x-sbg-version';
 const DEFAULT_DETECTION_TIMEOUT_MS = 5000;
 
 let cachedVersion: string | null | undefined;
+let unsupportedVersion: string | null = null;
 let detectionWaiters: Array<() => void> = [];
+const versionListeners = new Set<() => void>();
 
 function normalizeVersion(raw: string): string {
-  // Сервер отдаёт форматы `0.6.0` (прод) и `0.6.1-beta` (бета) — для
-  // сравнения с SBG_COMPATIBLE_VERSIONS отрезаем пре-релизный суффикс.
-  return raw.split('-')[0];
+  // Сервер отдаёт форматы `0.6.0` и `0.6.1-beta` - отрезаем пре-релизный суффикс и крайние пробелы.
+  return raw.trim().split('-')[0].trim();
+}
+
+function notifyVersionListeners(): void {
+  for (const listener of [...versionListeners]) {
+    listener();
+  }
 }
 
 function recordCapturedVersion(raw: string): void {
-  // Первый пойманный заголовок фиксируем. Повторы игнорируем: версия
-  // не должна меняться в середине сессии — если игра обновится на
-  // сервере, её собственный код покажет «требуется обновление», а нам
-  // важно знать версию на момент загрузки страницы.
-  if (cachedVersion) return;
-  cachedVersion = normalizeVersion(raw);
+  const version = normalizeVersion(raw);
+  if (version.length === 0) return;
+
+  if (cachedVersion !== undefined && cachedVersion !== null) {
+    // Поздний ответ с поддерживаемой версией не должен снимать блокировку после обнаружения несовместимой.
+    if (!SBG_COMPATIBLE_VERSIONS.includes(version) && unsupportedVersion === null) {
+      unsupportedVersion = version;
+      notifyVersionListeners();
+    }
+    return;
+  }
+
+  cachedVersion = version;
+  if (!SBG_COMPATIBLE_VERSIONS.includes(version)) {
+    unsupportedVersion = version;
+  }
   const resolved = detectionWaiters;
   detectionWaiters = [];
   for (const resolve of resolved) resolve();
+  notifyVersionListeners();
+}
+
+function isGameApiUrl(value: string): boolean {
+  const url = new URL(value, document.baseURI);
+  return url.origin === location.origin && url.pathname.startsWith('/api/');
 }
 
 /**
@@ -49,8 +71,9 @@ function recordCapturedVersion(raw: string): void {
  * запросы, иначе первые ответы пролетят мимо.
  */
 export function installGameVersionCapture(): void {
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- The wrapper forwards this explicitly with apply below.
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- this передаётся через apply.
   const originalFetch = window.fetch;
+  let captureFailureReported = false;
   window.fetch = function patchedFetch(
     this: typeof window,
     ...args: Parameters<typeof window.fetch>
@@ -58,8 +81,21 @@ export function installGameVersionCapture(): void {
     const responsePromise = originalFetch.apply(this, args);
     void responsePromise.then(
       (response) => {
-        const raw = response.headers.get(VERSION_HEADER);
-        if (raw) recordCapturedVersion(raw);
+        try {
+          const raw = response.headers.get(VERSION_HEADER);
+          if (!raw) return;
+
+          const [input] = args;
+          const requestUrl =
+            typeof input === 'string' ? input : 'href' in input ? input.href : input.url;
+          if (!isGameApiUrl(requestUrl)) return;
+          if (response.url && !isGameApiUrl(response.url)) return;
+          recordCapturedVersion(raw);
+        } catch (error) {
+          if (captureFailureReported) return;
+          captureFailureReported = true;
+          console.error('[SVP gameVersion] Не удалось прочитать версию игры:', error);
+        }
       },
       () => {
         // Оригинальный fetch упал — версии нет, но rejection оригинала
@@ -72,8 +108,8 @@ export function installGameVersionCapture(): void {
 
 /**
  * Ждёт, пока перехватчик поймает версию из /api/* ответа. Если за
- * `timeoutMs` ни один ответ не принёс заголовок — фиксирует null
- * (safe default: модули работают как на минимальной совместимой версии).
+ * `timeoutMs` ни один ответ не принёс заголовок, запуск продолжается.
+ * Перехватчик остаётся активным, чтобы поздний ответ мог подтвердить версию.
  * Идемпотентна: повторные вызовы после первого захвата/таймаута
  * резолвятся сразу.
  */
@@ -100,12 +136,36 @@ export function initGameVersionDetection(
 /** Сбрасывает кэш и ожидающих. Только для тестов. */
 export function resetDetectedVersionForTest(): void {
   cachedVersion = undefined;
+  unsupportedVersion = null;
   detectionWaiters = [];
+  versionListeners.clear();
 }
 
 /** Переопределяет кэш напрямую. Только для тестов. */
 export function setDetectedVersionForTest(version: string | null): void {
   cachedVersion = version;
+  unsupportedVersion =
+    version !== null && !SBG_COMPATIBLE_VERSIONS.includes(version) ? version : null;
+  notifyVersionListeners();
+}
+
+export function getUnsupportedSbgVersion(): string | null {
+  return unsupportedVersion;
+}
+
+export function isSbgVersionVerified(): boolean {
+  return (
+    typeof cachedVersion === 'string' &&
+    SBG_COMPATIBLE_VERSIONS.includes(cachedVersion) &&
+    unsupportedVersion === null
+  );
+}
+
+export function onSbgVersionChange(listener: () => void): () => void {
+  versionListeners.add(listener);
+  return () => {
+    versionListeners.delete(listener);
+  };
 }
 
 /**

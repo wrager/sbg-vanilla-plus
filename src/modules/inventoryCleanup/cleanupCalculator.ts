@@ -1,5 +1,5 @@
 import type { IInventoryItem, IInventoryReference } from '../../core/inventoryTypes';
-import { isInventoryReference } from '../../core/inventoryTypes';
+import { isInventoryItem, isInventoryReference } from '../../core/inventoryTypes';
 import {
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
@@ -33,36 +33,25 @@ export function shouldRunCleanup(
 }
 
 export function calculateDeletions(
-  items: readonly IInventoryItem[],
+  items: readonly unknown[],
   limits: ICleanupLimits,
 ): IDeletionEntry[] {
   const deletions: IDeletionEntry[] = [];
+  const parsedItems = items.filter(isInventoryItem);
 
-  const coresByLevel = groupByLevel(items, ITEM_TYPE_CORE);
+  const coresByLevel = groupByLevel(parsedItems, ITEM_TYPE_CORE);
   addLevelDeletions(coresByLevel, limits.cores, ITEM_TYPE_CORE, deletions);
 
-  const catalysersByLevel = groupByLevel(items, ITEM_TYPE_CATALYSER);
+  const catalysersByLevel = groupByLevel(parsedItems, ITEM_TYPE_CATALYSER);
   addLevelDeletions(catalysersByLevel, limits.catalysers, ITEM_TYPE_CATALYSER, deletions);
 
-  // Ключи удаляются при выполнении базовых условий выбора режима И наличии
-  // нативной поддержки lock/favorite-флагов в кэше: ВСЕ реф-стопки имеют
-  // поле `f`. Это сигнал, что сервер уже отдаёт lock/favorite-семантику для
-  // всего инвентаря (0.6.1+); без него удержание невозможно - не трогаем ключи,
-  // чтобы не удалить их вслепую (например, на старом 0.6.0 или при mix-кэше,
-  // когда часть стопок ещё с прежним форматом без `f`). Раньше проверялось
-  // `some`, но при mix-кэше стопки без `f` не попадают в protectedPointGuids
-  // и могли быть удалены даже у точки с замочком или звёздочкой. Симметрично с
-  // финальным guard в inventoryApi и с виверовым guard в refsOnMap через
-  // одну и ту же core-функцию isProtectionFlagSupportAvailable.
-  // Legacy SVP/CUI-избранные в логике удаления НЕ участвуют — они только
-  // источник миграции в favoritesMigration. Сама автоочистка блокируется
-  // на уровне runCleanup (см. inventoryCleanup.ts), пока миграция не сделана.
+  // Проверка должна видеть и ключи, которые отбрасывает парсер.
   if (
     limits.referencesMode === 'fast' &&
     limits.referencesFastLimit !== -1 &&
     isProtectionFlagSupportAvailable(items)
   ) {
-    addReferenceDeletions(items, limits.referencesFastLimit, deletions);
+    addReferenceDeletions(parsedItems, limits.referencesFastLimit, deletions);
   }
 
   return deletions;

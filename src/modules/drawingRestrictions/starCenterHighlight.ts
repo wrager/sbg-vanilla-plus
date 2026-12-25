@@ -3,6 +3,7 @@ import { findLayerByName, getOlMap } from '../../core/olMap';
 import { STAR_CENTER_CHANGED_EVENT, getActiveStarCenterGuid } from './starCenter';
 
 const POINTS_LAYER_NAME = 'points';
+const STAR_CENTER_HIGHLIGHT_LAYER_NAME = 'svp-star-center-highlight';
 
 let map: IOlMap | null = null;
 let pointsSource: IOlVectorSource | null = null;
@@ -74,6 +75,7 @@ function createOverlayLayer(targetMap: IOlMap): boolean {
   overlaySource = new ol.source.Vector();
   overlayLayer = new ol.layer.Vector({
     source: overlaySource,
+    name: STAR_CENTER_HIGHLIGHT_LAYER_NAME,
     // zIndex выше стандартных слоёв игры, чтобы кольцо было поверх иконки.
     zIndex: 999,
   });

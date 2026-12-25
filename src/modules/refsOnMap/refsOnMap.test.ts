@@ -1,10 +1,25 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   colorWithAlpha,
   getTeamColor,
   refsOnMap,
   uninstallInviewFetchHookForTest,
 } from './refsOnMap';
-import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
+import * as toastModule from '../../core/toast';
+import type {
+  IOlFeature,
+  IOlInteraction,
+  IOlLayer,
+  IOlMap,
+  IOlVectorSource,
+  IOlView,
+} from '../../core/olMap';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -99,9 +114,13 @@ function makeLayer(
 function makeMap(
   layers: IOlLayer[],
   view: IOlView,
+  interactions: IOlInteraction[] = [],
 ): IOlMap & {
   _clickListeners: ((event: unknown) => void)[];
   _moveendListeners: (() => void)[];
+  addLayer: jest.MockedFunction<IOlMap['addLayer']>;
+  removeLayer: jest.MockedFunction<IOlMap['removeLayer']>;
+  forEachFeatureAtPixel: jest.Mock;
 } {
   const clickListeners: ((event: unknown) => void)[] = [];
   const moveendListeners: (() => void)[] = [];
@@ -111,7 +130,7 @@ function makeMap(
     getView: () => view,
     getSize: () => [800, 600],
     getLayers: () => ({ getArray: () => layers }),
-    getInteractions: () => ({ getArray: () => [] }),
+    getInteractions: () => ({ getArray: () => interactions }),
     addLayer: jest.fn(),
     removeLayer: jest.fn(),
     updateSize: jest.fn(),
@@ -156,7 +175,7 @@ function setupInventoryDom(): void {
   `;
 }
 
-function mockOl(): void {
+function mockOl(): () => IOlFeature[] {
   const featureProperties = new Map<IOlFeature, Record<string, unknown>>();
 
   window.ol = {
@@ -167,9 +186,11 @@ function mockOl(): void {
         .mockImplementation(() => makeSource()) as unknown as new () => IOlVectorSource,
     },
     layer: {
-      Vector: jest.fn().mockImplementation(() => makeLayer('svp-refs-on-map')) as unknown as new (
-        options: Record<string, unknown>,
-      ) => IOlLayer,
+      Vector: jest
+        .fn()
+        .mockImplementation((options?: { source?: IOlVectorSource }) =>
+          makeLayer('svp-refs-on-map', options?.source ?? null),
+        ) as unknown as new (options: Record<string, unknown>) => IOlLayer,
     },
     Feature: jest.fn().mockImplementation(() => {
       const feature: IOlFeature = {
@@ -236,6 +257,7 @@ function mockOl(): void {
       })) as unknown as new (options: Record<string, unknown>) => unknown,
     },
   };
+  return () => [...featureProperties.keys()];
 }
 
 function setInventoryCache(): void {
@@ -358,9 +380,8 @@ describe('refsOnMap getTeamColor', () => {
 // ── enable / disable ─────────────────────────────────────────────────────────
 
 jest.mock('../../core/olMap', () => ({
+  ...jest.requireActual<typeof import('../../core/olMap')>('../../core/olMap'),
   getOlMap: jest.fn(),
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- requireActual returns any
-  findLayerByName: jest.requireActual('../../core/olMap').findLayerByName,
 }));
 
 jest.mock('../../core/refsHighlightSync', () => ({
@@ -376,7 +397,7 @@ jest.mock('../../core/playerTeam', () => ({
   getPlayerTeam: jest.fn(),
 }));
 
-import { getOlMap } from '../../core/olMap';
+import { findLayerByName, getOlMap } from '../../core/olMap';
 import { getPlayerTeam } from '../../core/playerTeam';
 import * as refsDeletionMigrationGate from '../../core/refsDeletionMigrationGate';
 
@@ -399,7 +420,10 @@ async function flushAsync(): Promise<void> {
 // и keepOne явно перезаписывают этот state через saveRefsOnMapSettings.
 beforeEach(() => {
   localStorage.setItem('svp_refsOnMap', JSON.stringify({ ownTeamMode: 'delete' }));
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
 });
+
+afterEach(resetDetectedVersionForTest);
 
 describe('refsOnMap enable/disable', () => {
   let view: ReturnType<typeof makeView>;
@@ -629,15 +653,22 @@ describe('refsOnMap viewer', () => {
   test('removes follow key on close when it was absent before opening viewer', () => {
     // Ключ 'follow' отсутствует до showViewer - disableFollowMode пишет
     // 'false', restoreFollowMode обязан вернуть исходное состояние через
-    // removeItem, а не оставить явный 'false'.
+    // removeItem и включить флажок (дефолт игры при отсутствующем ключе).
     localStorage.removeItem('follow');
+    const checkbox = document.querySelector('#toggle-follow');
+    if (!(checkbox instanceof HTMLInputElement)) {
+      throw new Error('Отсутствует #toggle-follow');
+    }
+    checkbox.checked = true;
 
     setInventoryCache();
     clickShowButton();
     expect(localStorage.getItem('follow')).toBe('false');
+    expect(checkbox.checked).toBe(false);
 
     clickCloseButton();
     expect(localStorage.getItem('follow')).toBeNull();
+    expect(checkbox.checked).toBe(true);
   });
 
   test('restores inventory open state when it was open before opening viewer', () => {
@@ -731,6 +762,221 @@ describe('refsOnMap viewer', () => {
     expect(trash.style.display).toBe('none');
   });
 
+  test('viewer body-class ставится при открытии и снимается при закрытии', () => {
+    setInventoryCache();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
+    clickShowButton();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(true);
+    clickCloseButton();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
+  });
+
+  test('viewer скрывает игровые слои, svp-draw-tools и svp-star-center-highlight, не трогая подложку и уже скрытые слои', () => {
+    const baseLayer = makeLayer('osm', makeSource());
+    const drawLayer = makeLayer('svp-draw-tools', makeSource());
+    const starHighlightLayer = makeLayer('svp-star-center-highlight', makeSource());
+    const preHiddenLayer = makeLayer('lines-custom', makeSource());
+    preHiddenLayer.setVisible?.(false);
+    map.getLayers().getArray().push(baseLayer, drawLayer, starHighlightLayer, preHiddenLayer);
+
+    setInventoryCache();
+    clickShowButton();
+
+    for (const layerName of [
+      'points',
+      'lines',
+      'regions',
+      'svp-draw-tools',
+      'svp-star-center-highlight',
+    ]) {
+      expect(findLayerByName(map, layerName)?.getVisible?.()).toBe(false);
+    }
+    expect(baseLayer.getVisible?.()).toBe(true);
+    expect(preHiddenLayer.getVisible?.()).toBe(false);
+
+    clickCloseButton();
+
+    for (const layerName of [
+      'points',
+      'lines',
+      'regions',
+      'svp-draw-tools',
+      'svp-star-center-highlight',
+    ]) {
+      expect(findLayerByName(map, layerName)?.getVisible?.()).toBe(true);
+    }
+    expect(baseLayer.getVisible?.()).toBe(true);
+    expect(preHiddenLayer.getVisible?.()).toBe(false);
+  });
+
+  test('viewer временно выключает активный .region-picker и восстанавливает его при закрытии', () => {
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control active';
+    let countRegions = true;
+    regionPicker.addEventListener('click', () => {
+      countRegions = !countRegions;
+      regionPicker.classList.toggle('active', countRegions);
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(countRegions).toBe(false);
+    expect(regionPicker.classList.contains('active')).toBe(false);
+
+    clickCloseButton();
+    expect(countRegions).toBe(true);
+    expect(regionPicker.classList.contains('active')).toBe(true);
+  });
+
+  test('viewer не включает выключенный .region-picker при открытии и закрытии', () => {
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control';
+    let clickCount = 0;
+    regionPicker.addEventListener('click', () => {
+      clickCount++;
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    clickCloseButton();
+    expect(clickCount).toBe(0);
+  });
+
+  test('viewer закрывает открытую панель инструментов drawTools через кнопку закрытия', () => {
+    const toolbar = document.createElement('div');
+    toolbar.className = 'svp-draw-tools-toolbar svp-draw-tools-toolbar-open';
+    const closeToolbarButton = document.createElement('button');
+    closeToolbarButton.className = 'svp-draw-tools-close-button';
+    let closeClicks = 0;
+    closeToolbarButton.addEventListener('click', () => {
+      closeClicks++;
+      toolbar.classList.remove('svp-draw-tools-toolbar-open');
+    });
+    toolbar.appendChild(closeToolbarButton);
+    document.body.appendChild(toolbar);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(closeClicks).toBe(1);
+    expect(toolbar.classList.contains('svp-draw-tools-toolbar-open')).toBe(false);
+  });
+
+  test('viewer временно отключает активный PinchRotate и не включает изначально неактивный', () => {
+    class FakePinchRotate implements IOlInteraction {
+      private active: boolean;
+      constructor(initialActive = true) {
+        this.active = initialActive;
+      }
+      setActive(active: boolean): void {
+        this.active = active;
+      }
+      getActive(): boolean {
+        return this.active;
+      }
+    }
+
+    const activePinch = new FakePinchRotate(true);
+    const inactivePinch = new FakePinchRotate(false);
+    map.getInteractions().getArray().push(activePinch, inactivePinch);
+    if (window.ol) {
+      window.ol.interaction = {
+        PinchRotate: FakePinchRotate,
+      };
+    }
+
+    setInventoryCache();
+    clickShowButton();
+    expect(activePinch.getActive()).toBe(false);
+    expect(inactivePinch.getActive()).toBe(false);
+
+    clickCloseButton();
+    expect(activePinch.getActive()).toBe(true);
+    expect(inactivePinch.getActive()).toBe(false);
+  });
+
+  test('disable модуля при открытом viewer снимает body-class и возвращает слои и режимы карты', async () => {
+    class FakePinchRotate implements IOlInteraction {
+      private active = true;
+      setActive(active: boolean): void {
+        this.active = active;
+      }
+      getActive(): boolean {
+        return this.active;
+      }
+    }
+
+    const activePinch = new FakePinchRotate();
+    const drawLayer = makeLayer('svp-draw-tools', makeSource());
+    map.getLayers().getArray().push(drawLayer);
+    map.getInteractions().getArray().push(activePinch);
+    if (window.ol) {
+      window.ol.interaction = {
+        PinchRotate: FakePinchRotate,
+      };
+    }
+
+    const regionPicker = document.createElement('div');
+    regionPicker.className = 'region-picker ol-unselectable ol-control active';
+    regionPicker.addEventListener('click', () => {
+      regionPicker.classList.toggle('active');
+    });
+    document.body.appendChild(regionPicker);
+
+    setInventoryCache();
+    clickShowButton();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(true);
+    expect(drawLayer.getVisible?.()).toBe(false);
+    expect(activePinch.getActive()).toBe(false);
+    expect(regionPicker.classList.contains('active')).toBe(false);
+
+    await refsOnMap.disable();
+    expect(document.body.classList.contains('svp-refs-on-map-viewer-open')).toBe(false);
+    expect(drawLayer.getVisible?.()).toBe(true);
+    expect(activePinch.getActive()).toBe(true);
+    expect(regionPicker.classList.contains('active')).toBe(true);
+  });
+
+  test('styles.css скрывает контролы карты и панель drawTools при открытом viewer, оставляя .ol-zoom видимым', () => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
+    document.head.appendChild(style);
+    try {
+      const sheet = style.sheet;
+      if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
+      const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
+      const hiddenRules = Array.from(sheet.cssRules)
+        .filter(isStyleRule)
+        .filter((rule) => rule.style.getPropertyValue('display') === 'none');
+
+      document.body.classList.add('svp-refs-on-map-viewer-open');
+      for (const className of [
+        'ol-rotate',
+        'ol-scale-line',
+        'ol-attribution',
+        'region-picker',
+        'svp-ol-stack-item',
+        'svp-draw-tools-toolbar',
+      ]) {
+        const control = document.createElement('div');
+        control.className = className;
+        document.body.appendChild(control);
+        const isHidden = hiddenRules.some((rule) => control.matches(rule.selectorText));
+        expect(isHidden).toBe(true);
+      }
+
+      const zoomControl = document.createElement('div');
+      zoomControl.className = 'ol-zoom';
+      document.body.appendChild(zoomControl);
+      const isZoomHidden = hiddenRules.some((rule) => zoomControl.matches(rule.selectorText));
+      expect(isZoomHidden).toBe(false);
+    } finally {
+      document.body.classList.remove('svp-refs-on-map-viewer-open');
+      style.remove();
+    }
+  });
+
   test('locked-note удалён: в DOM его нет', () => {
     setInventoryCache();
     clickShowButton();
@@ -781,6 +1027,231 @@ describe('refsOnMap viewer', () => {
     clickHandler({ pixel: [0, 0] });
     expect((allFeatures[0].getProperties?.() ?? {}).isSelected).toBe(true);
   });
+
+  describe('защита bottomStack от случайного клика после тапа по карте', () => {
+    function getViewerFeatures(): IOlFeature[] {
+      if (map.addLayer.mock.calls.length === 0) return [];
+      const addedLayer = map.addLayer.mock.calls[0][0];
+      return addedLayer.getSource()?.getFeatures() ?? [];
+    }
+
+    function tapMapFeature(feature: IOlFeature | null): HTMLDivElement {
+      let mapElement = document.querySelector<HTMLDivElement>('#map');
+      if (!mapElement) {
+        mapElement = document.createElement('div');
+        mapElement.id = 'map';
+        document.body.appendChild(mapElement);
+      }
+      mapElement.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      map.forEachFeatureAtPixel.mockImplementation(
+        (_pixel: unknown, callback: (hit: IOlFeature) => void) => {
+          if (feature) callback(feature);
+        },
+      );
+      const clickHandler = map._clickListeners[0];
+      clickHandler({ pixel: [0, 0] });
+      return mapElement;
+    }
+
+    test('блокирует завершающий click по кнопкам и режимам bottomStack при первом выборе точки', () => {
+      const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      try {
+        setInventoryCache();
+        clickShowButton();
+        const features = getViewerFeatures();
+
+        tapMapFeature(features[0] ?? null);
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+        const trash = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-trash');
+        const keepRadio = document.querySelector<HTMLInputElement>(
+          '.svp-refs-on-map-mode__option--keep input[type="radio"]',
+        );
+
+        cancel?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        trash?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(confirmSpy).not.toHaveBeenCalled();
+
+        const radioAllowed = keepRadio?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(radioAllowed).toBe(false);
+      } finally {
+        confirmSpy.mockRestore();
+      }
+    });
+
+    test('блокирует завершающий click и при довыборе второй точки, и при тапе без смены выбора', () => {
+      setInventoryCache();
+      clickShowButton();
+      const features = getViewerFeatures();
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+
+      tapMapFeature(features[0] ?? null);
+      tapMapFeature(features[1] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
+
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+      );
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
+
+      tapMapFeature(null);
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+      );
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(features[1]?.getProperties?.().isSelected).toBe(true);
+    });
+
+    test('сразу пропускает осознанный второй тап, начавшийся внутри bottomStack, без задержки и без pointer-events: none', () => {
+      setInventoryCache();
+      clickShowButton();
+      const features = getViewerFeatures();
+      const stack = document.querySelector<HTMLElement>('.svp-refs-on-map-bottom-stack');
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+
+      tapMapFeature(features[0] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+      expect(stack?.classList.contains('svp-refs-on-map-bottom-stack--cooldown')).toBe(false);
+
+      cancel?.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      cancel?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+      );
+      expect(features[0]?.getProperties?.().isSelected).toBe(false);
+    });
+
+    test('не блокирует клавиатурную и программную активацию (detail === 0) сразу после тапа по карте', () => {
+      setInventoryCache();
+      clickShowButton();
+      const features = getViewerFeatures();
+      const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+
+      tapMapFeature(features[0] ?? null);
+      expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+      cancel?.click();
+      expect(features[0]?.getProperties?.().isSelected).toBe(false);
+    });
+
+    test('hideViewer снимает подписку pointerdown с document и сбрасывает флаг блокировки', () => {
+      const removeListenerSpy = jest.spyOn(document, 'removeEventListener');
+      try {
+        setInventoryCache();
+        clickShowButton();
+        const features = getViewerFeatures();
+
+        tapMapFeature(features[0] ?? null);
+        clickCloseButton();
+
+        const removedPointerDown = removeListenerSpy.mock.calls.some(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(removedPointerDown).toBe(true);
+      } finally {
+        removeListenerSpy.mockRestore();
+      }
+    });
+
+    test('повторный enable и showViewer после disable при открытом viewer не дублирует обработчики', async () => {
+      const addListenerSpy = jest.spyOn(document, 'addEventListener');
+      const removeListenerSpy = jest.spyOn(document, 'removeEventListener');
+      try {
+        setInventoryCache();
+        clickShowButton();
+        expect(map._clickListeners).toHaveLength(1);
+        expect(map._moveendListeners).toHaveLength(1);
+
+        await refsOnMap.disable();
+        const removedPointerDown = removeListenerSpy.mock.calls.some(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(removedPointerDown).toBe(true);
+        expect(map._clickListeners).toHaveLength(0);
+        expect(map._moveendListeners).toHaveLength(0);
+
+        addListenerSpy.mockClear();
+        removeListenerSpy.mockClear();
+
+        await refsOnMap.enable();
+        clickShowButton();
+
+        const addedPointerDownCalls = addListenerSpy.mock.calls.filter(
+          (call) => call[0] === 'pointerdown' && call[2] === true,
+        );
+        expect(addedPointerDownCalls).toHaveLength(1);
+        expect(map._clickListeners).toHaveLength(1);
+        expect(map._moveendListeners).toHaveLength(1);
+
+        const latestLayer = map.addLayer.mock.calls[map.addLayer.mock.calls.length - 1][0];
+        const features = latestLayer.getSource()?.getFeatures() ?? [];
+        expect(features.length).toBeGreaterThan(0);
+        tapMapFeature(features[0]);
+        expect(features[0]?.getProperties?.().isSelected).toBe(true);
+
+        const cancel = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-cancel');
+        let cancelClicks = 0;
+        cancel?.addEventListener('click', () => {
+          cancelClicks++;
+        });
+        cancel?.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+        cancel?.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+        );
+        expect(cancelClicks).toBe(1);
+        expect(features[0]?.getProperties?.().isSelected).toBe(false);
+      } finally {
+        addListenerSpy.mockRestore();
+        removeListenerSpy.mockRestore();
+      }
+    });
+
+    test('styles.css пропускает клики через контейнер bottomStack и принимает их на интерактивных элементах', () => {
+      const style = document.createElement('style');
+      style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
+      document.head.appendChild(style);
+      try {
+        const sheet = style.sheet;
+        if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
+        const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
+        const rules = Array.from(sheet.cssRules).filter(isStyleRule);
+        const findRule = (selector: string): CSSStyleRule | undefined =>
+          rules.find((rule) => rule.selectorText === selector);
+
+        const stackRule = findRule('.svp-refs-on-map-bottom-stack');
+        expect(stackRule?.style.getPropertyValue('align-items')).toBe('flex-end');
+        expect(stackRule?.style.getPropertyValue('pointer-events')).toBe('none');
+
+        const infoRule = findRule('.svp-refs-on-map-selection-info');
+        expect(infoRule?.style.getPropertyValue('pointer-events')).toBe('none');
+
+        for (const selector of [
+          '.svp-refs-on-map-trash',
+          '.svp-refs-on-map-cancel',
+          '.svp-refs-on-map-mode',
+        ]) {
+          expect(findRule(selector)?.style.getPropertyValue('pointer-events')).toBe('auto');
+        }
+
+        const hasCooldownRule = rules.some((rule) =>
+          rule.selectorText.includes('svp-refs-on-map-bottom-stack--cooldown'),
+        );
+        expect(hasCooldownRule).toBe(false);
+      } finally {
+        style.remove();
+      }
+    });
+  });
 });
 
 // ── lock protection at delete ────────────────────────────────────────────────
@@ -788,6 +1259,7 @@ describe('refsOnMap viewer', () => {
 describe('refsOnMap lock protection', () => {
   let view: ReturnType<typeof makeView>;
   let map: ReturnType<typeof makeMap>;
+  let getKeyFeatures: ReturnType<typeof mockOl>;
   let originalConfirm: typeof window.confirm;
   let originalFetch: typeof window.fetch;
   let getLegacyMigrationBlockReasonSpy: jest.SpiedFunction<
@@ -828,7 +1300,7 @@ describe('refsOnMap lock protection', () => {
     const regionsLayer = makeLayer('regions', makeSource());
     map = makeMap([pointsLayer, linesLayer, regionsLayer], view);
     mockGetOlMap.mockResolvedValue(map);
-    mockOl();
+    getKeyFeatures = mockOl();
     originalConfirm = window.confirm;
     originalFetch = window.fetch;
     // По умолчанию fetch отвечает пустым для /api/point - тесты этого блока
@@ -878,6 +1350,268 @@ describe('refsOnMap lock protection', () => {
     ];
     localStorage.setItem('inventory-cache', JSON.stringify(items));
   }
+
+  const openKeys = {
+    t: 3,
+    a: 4,
+    c: [100.5, 13.7],
+    g: 'ref-1',
+    l: 'point-1',
+    ti: 'Open Point',
+    f: null,
+  };
+  const otherKeys = { ...openKeys, g: 'ref-2', l: 'point-2', ti: 'Other Point' };
+
+  async function openMapWithKeys(cache: string): Promise<IOlFeature[]> {
+    localStorage.setItem('inventory-cache', cache);
+    clickShowButton();
+    await flushAsync();
+    return getKeyFeatures();
+  }
+
+  function selectKeyFeature(feature: IOlFeature): HTMLButtonElement {
+    map.forEachFeatureAtPixel.mockImplementation(
+      (_pixel: number[], callback: (hit: IOlFeature, layer: IOlLayer | null) => unknown) => {
+        callback(feature, null);
+      },
+    );
+    map._clickListeners[0]({ pixel: [0, 0] });
+    const trash = document.querySelector<HTMLButtonElement>('.svp-refs-on-map-trash');
+    if (!trash) throw new Error('key deletion button missing');
+    return trash;
+  }
+
+  function mockRefDeletionRequests(): jest.MockedFunction<typeof window.fetch> {
+    const fetchRequests = jest.fn<ReturnType<typeof window.fetch>, Parameters<typeof window.fetch>>(
+      () => Promise.resolve(new Response(JSON.stringify({ count: { total: 100 } }))),
+    );
+    window.fetch = fetchRequests;
+    return fetchRequests;
+  }
+
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Key deletion disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Key deletion disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'показывает ключи на карте, но блокирует удаление на неподтверждённой версии $version с тостом ошибки',
+    async ({ version, expectedMessage }) => {
+      setDetectedVersionForTest(version);
+      const cache = JSON.stringify([openKeys]);
+      const features = await openMapWithKeys(cache);
+      expect(features).toHaveLength(1);
+      const trash = selectKeyFeature(features[0]);
+      const confirmDeletion = jest.fn(() => true);
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(confirmDeletion).not.toHaveBeenCalled();
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(showToastSpy).toHaveBeenCalledWith(expectedMessage, { type: 'error' });
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+
+        if (version === null) {
+          setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+          trash.click();
+          await flushAsync();
+          expect(fetchRequests).toHaveBeenCalledWith(
+            '/api/inventory',
+            expect.objectContaining({ method: 'DELETE' }),
+          );
+        }
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test.each([4, 6, 'lock', { locked: true }])(
+    'неизвестный флаг %p блокирует удаление ключей с карты и сохраняет иконку известных битов',
+    async (flag) => {
+      const cache = JSON.stringify([openKeys, { ...otherKeys, g: 'ref-unknown', f: flag }]);
+      const features = await openMapWithKeys(cache);
+      if (flag === 6) {
+        const unknownReference = features.find((feature) => feature.getId() === 'ref-unknown');
+        expect(unknownReference).toBeDefined();
+        expect(unknownReference?.get?.('isLocked')).toBe(true);
+        expect(unknownReference?.get?.('isFavorited')).toBe(false);
+      }
+      const trash = selectKeyFeature(features[0]);
+      const confirmDeletion = jest.fn(() => true);
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(confirmDeletion).not.toHaveBeenCalled();
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Key deletion disabled: could not verify lock and favorite protection.',
+          { type: 'error' },
+        );
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test.each(['schema', 'version', 'selected key moved to another point'])(
+    'просмотр на карте повторяет проверку %s после подтверждения',
+    async (change) => {
+      const initialCache = JSON.stringify([openKeys, otherKeys]);
+      const freshCache =
+        change === 'schema'
+          ? JSON.stringify([openKeys, { ...otherKeys, f: { locked: true } }])
+          : change === 'selected key moved to another point'
+            ? JSON.stringify([{ ...openKeys, l: 'other-point' }, otherKeys])
+            : initialCache;
+      const [openFeature] = await openMapWithKeys(initialCache);
+      const trash = selectKeyFeature(openFeature);
+      const confirmDeletion = jest.fn(() => {
+        localStorage.setItem('inventory-cache', freshCache);
+        if (change === 'version') setDetectedVersionForTest('99.0.0');
+        return true;
+      });
+      window.confirm = confirmDeletion;
+      const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(confirmDeletion).toHaveBeenCalledTimes(1);
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
+        const expectedMessage =
+          change === 'version'
+            ? 'Key deletion disabled: game version 99.0.0 is not supported.'
+            : 'Key deletion disabled: could not verify lock and favorite protection.';
+        expect(showToastSpy).toHaveBeenCalledWith(expectedMessage, { type: 'error' });
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test('исчезновение всех выбранных стопок во время confirm показывает нейтральный тост без ложной ошибки защиты', async () => {
+    const initialCache = JSON.stringify([openKeys, otherKeys]);
+    const [openFeature] = await openMapWithKeys(initialCache);
+    const trash = selectKeyFeature(openFeature);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', JSON.stringify([otherKeys]));
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+    const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+    try {
+      trash.click();
+      await flushAsync();
+
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Selected keys are no longer in inventory.');
+    } finally {
+      showToastSpy.mockRestore();
+    }
+  });
+
+  test.each([
+    { label: 'пустой массив []', freshCache: JSON.stringify([]) },
+    {
+      label: 'инвентарь без ключей (только ядро)',
+      freshCache: JSON.stringify([{ g: 'core-1', t: 1, l: 1, a: 5 }]),
+    },
+  ])(
+    'исчезновение последнего ключа при валидном инвентаре ($label) показывает нейтральный тост, а не ошибку защиты',
+    async ({ freshCache }) => {
+      const initialCache = JSON.stringify([openKeys]);
+      const [openFeature] = await openMapWithKeys(initialCache);
+      const trash = selectKeyFeature(openFeature);
+      window.confirm = jest.fn(() => {
+        localStorage.setItem('inventory-cache', freshCache);
+        return true;
+      });
+      const fetchRequests = mockRefDeletionRequests();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+      try {
+        trash.click();
+        await flushAsync();
+
+        expect(fetchRequests).not.toHaveBeenCalled();
+        expect(showToastSpy).toHaveBeenCalledTimes(1);
+        expect(showToastSpy).toHaveBeenCalledWith('Selected keys are no longer in inventory.');
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
+
+  test('повреждение inventory-cache во время confirm блокирует удаление с тостом ошибки защиты', async () => {
+    const initialCache = JSON.stringify([openKeys]);
+    const [openFeature] = await openMapWithKeys(initialCache);
+    const trash = selectKeyFeature(openFeature);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', '{broken-json');
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+    const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+
+    try {
+      trash.click();
+      await flushAsync();
+
+      expect(fetchRequests).not.toHaveBeenCalled();
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        'Key deletion disabled: could not verify lock and favorite protection.',
+        { type: 'error' },
+      );
+    } finally {
+      showToastSpy.mockRestore();
+    }
+  });
+
+  test('исчезновение одной из выбранных стопок во время confirm не отменяет удаление второй точки', async () => {
+    const initialCache = JSON.stringify([openKeys, otherKeys]);
+    const features = await openMapWithKeys(initialCache);
+    selectKeyFeature(features[0]);
+    const trash = selectKeyFeature(features[1]);
+    window.confirm = jest.fn(() => {
+      localStorage.setItem('inventory-cache', JSON.stringify([otherKeys]));
+      return true;
+    });
+    const fetchRequests = mockRefDeletionRequests();
+
+    trash.click();
+    await flushAsync();
+
+    const deleteCalls = fetchRequests.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+    expect(deleteCalls).toHaveLength(1);
+    const [, init] = deleteCalls[0];
+    if (typeof init?.body !== 'string') throw new Error('expected string request body');
+    expect(JSON.parse(init.body)).toEqual({
+      selection: { 'ref-2': 4 },
+      tab: 3,
+    });
+  });
 
   test('clicking trash with all-locked selection toasts and skips delete', async () => {
     setInventoryCacheWithLocks();
@@ -979,6 +1713,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1031,6 +1766,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1105,6 +1841,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
@@ -1118,7 +1855,7 @@ describe('refsOnMap lock protection', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining('refsOnMap'),
-      expect.stringContaining('Unrecognized'),
+      expect.stringContaining('missing inventory count'),
     );
     // inventory-cache не тронут: ref-1 остался с amount=4.
     const cache = JSON.parse(localStorage.getItem('inventory-cache') ?? '[]') as Array<{
@@ -1171,6 +1908,7 @@ describe('refsOnMap lock protection', () => {
     // Развязываем pending await fetch, чтобы handleDeleteClick дошёл до
     // finally и не лип в event loop между тестами.
     resolveResponse({
+      ok: true,
       json: () => Promise.resolve({ count: { total: 90 } }),
     } as unknown as Response);
     await flushAsync();
@@ -1308,6 +2046,7 @@ describe('refsOnMap lock protection', () => {
     window.confirm = jest.fn(() => true);
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 96 } }),
       } as unknown as Response),
     );
@@ -1369,6 +2108,7 @@ describe('refsOnMap lock protection', () => {
     });
     const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() => {
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1500,6 +2240,7 @@ describe('refsOnMap lock protection', () => {
         return firstResponse;
       }
       return Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response);
     });
@@ -1516,6 +2257,7 @@ describe('refsOnMap lock protection', () => {
 
     if (releaseFirst === undefined) throw new Error('releaseFirst not wired');
     releaseFirst({
+      ok: true,
       json: () => Promise.resolve({ count: { total: 90 } }),
     } as unknown as Response);
     await Promise.resolve();
@@ -1566,6 +2308,7 @@ describe('refsOnMap lock protection', () => {
     });
     const fetchSpy = jest.fn(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve({ count: { total: 90 } }),
       } as unknown as Response),
     );

@@ -1,5 +1,12 @@
 import type { IInventoryReference, IInventoryReferenceFull } from './inventoryTypes';
-import { isInventoryReference, isInventoryReferenceFull, MARK_FLAG_BITS } from './inventoryTypes';
+import {
+  isInventoryReference,
+  isInventoryReferenceFull,
+  isKnownReferenceProtectionFlag,
+  MARK_FLAG_BITS,
+} from './inventoryTypes';
+import { ITEM_TYPE_REFERENCE } from './gameConstants';
+import { isRecord } from './isRecord';
 
 /**
  * Допустимые значения битовой маски для фильтрации по полю `f`:
@@ -9,18 +16,22 @@ type FlagMask = 1 | 2 | 3;
 
 export const INVENTORY_CACHE_KEY = 'inventory-cache';
 
-/** Читает и парсит inventory-cache из localStorage. Возвращает пустой массив при ошибке. */
-export function readInventoryCache(): unknown[] {
+/** Читает массив inventory-cache из localStorage или возвращает null при отсутствии и ошибке парсинга. */
+export function readValidatedInventoryCache(): unknown[] | null {
   const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
-  if (!raw) return [];
+  if (!raw) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return [];
+    return null;
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed;
+  return Array.isArray(parsed) ? parsed : null;
+}
+
+/** Читает и парсит inventory-cache из localStorage. Возвращает пустой массив при ошибке. */
+export function readInventoryCache(): unknown[] {
+  return readValidatedInventoryCache() ?? [];
 }
 
 /** Возвращает ключи (refs) из inventory-cache с базовыми полями. */
@@ -33,12 +44,6 @@ export function readFullInventoryReferences(): IInventoryReferenceFull[] {
   return readInventoryCache().filter(isInventoryReferenceFull);
 }
 
-/**
- * Базовая агрегация per-point по битовой маске флага `f`. Не экспортируется:
- * публичные обёртки фиксируют доменные маски, а единая точка проверки
- * `typeof item.f !== 'number'` и `isInventoryReference` исключает рассинхрон
- * между масками (включая `f: null` в SBG 0.7.2 и отсутствие `f` на 0.6.0).
- */
 function buildPointGuidsByFlagMask(items: readonly unknown[], mask: FlagMask): Set<string> {
   const result = new Set<string>();
   for (const item of items) {
@@ -67,35 +72,79 @@ export function buildLockedPointGuids(items: readonly unknown[]): Set<string> {
 }
 
 /**
- * Возвращает GUID'ы точек, удерживаемых от удаления: хотя бы одна стопка ключей
- * помечена флагом lock (бит 1) ИЛИ favorite (бит 0) поля `f`. Семантика
- * пользователю едина: «эту точку я отметил - её ключи не удалять автоочисткой
- * и не удалять через viewer refsOnMap». Lock в SBG 0.6.1 - явный замочек,
- * favorite - звёздочка; оба знака пользователь ставит сам, и оба означают
- * «не трогать».
- *
- * Per-point агрегация та же, что и у `buildLockedPointGuids`: одна
- * стопка с замочком или звёздочкой - вся точка удерживается. Игрок видит точку, не стопку.
+ * Возвращает GUID точек, удерживаемых от удаления ключей.
+ * Работает fail-closed по сырому кэшу: любая запись t=3 со строковым l и полем f,
+ * отличным от 0 и null (включая незнакомые флаги и отсутствие f), защищает точку.
  */
 export function buildProtectedPointGuids(items: readonly unknown[]): Set<string> {
-  // TypeScript не выводит literal-тип из побитового OR; приведение безопасно:
-  // 0b01 | 0b10 = 0b11 = 3, входит в FlagMask.
-  const protectionMask = (MARK_FLAG_BITS.favorite | MARK_FLAG_BITS.locked) as FlagMask;
-  return buildPointGuidsByFlagMask(items, protectionMask);
+  const result = new Set<string>();
+  for (const item of items) {
+    if (!isRecord(item) || item.t !== ITEM_TYPE_REFERENCE || typeof item.l !== 'string') {
+      continue;
+    }
+    if (item.f !== 0 && item.f !== null) {
+      result.add(item.l);
+    }
+  }
+  return result;
+}
+
+type ReferenceProtectionState = 'supported' | 'empty' | 'blocked';
+
+function inspectReferenceProtection(items: readonly unknown[]): ReferenceProtectionState {
+  let hasReferences = false;
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.t !== 'number' || !Number.isFinite(item.t)) {
+      return 'blocked';
+    }
+    if (item.t !== ITEM_TYPE_REFERENCE) continue;
+    if (!isInventoryReference(item) || !isKnownReferenceProtectionFlag(item.f)) {
+      return 'blocked';
+    }
+    hasReferences = true;
+  }
+  return hasReferences ? 'supported' : 'empty';
 }
 
 /**
- * Можно ли полагаться на поле `f` стопок для защиты ключей. Поле появилось в
- * SBG 0.6.1 (в 0.7.2 неотмеченные стопки приходят с `f: null`, а не 0); на
- * 0.6.0 поля нет (`undefined`), и удаление прошло бы вслепую.
- *
- * Проверка через `every`: ВСЕ реф-стопки должны иметь поле `f` (число или null),
- * чтобы исключить удаление на mix-кэше. Для пустого набора рефов возвращает false.
+ * Проверяет по сырому кэшу, что в инвентаре есть ключи и у всех записей
+ * распознана схема защиты замочком и звёздочкой. Возвращает false при отсутствии ключей.
  */
 export function isProtectionFlagSupportAvailable(items: readonly unknown[]): boolean {
-  const refStacks = items.filter(isInventoryReference);
-  if (refStacks.length === 0) return false;
-  return refStacks.every((item) => item.f !== undefined);
+  return inspectReferenceProtection(items) === 'supported';
+}
+
+/**
+ * Возвращает true, если в сыром кэше есть нераспознанная запись или ключ
+ * с неизвестным форматом защиты (в отличие от простого отсутствия ключей).
+ */
+export function isReferenceProtectionBlocked(items: readonly unknown[]): boolean {
+  return inspectReferenceProtection(items) === 'blocked';
+}
+
+export function areReferenceStacksDeletable(
+  items: readonly unknown[],
+  guids: readonly string[],
+  pointGuids?: ReadonlyMap<string, string>,
+): boolean {
+  if (guids.length === 0 || !isProtectionFlagSupportAvailable(items)) return false;
+
+  const protectedPoints = buildProtectedPointGuids(items);
+  const referencesByGuid = new Map<string, IInventoryReference | null>();
+  for (const item of items) {
+    if (!isInventoryReference(item)) continue;
+    referencesByGuid.set(item.g, referencesByGuid.has(item.g) ? null : item);
+  }
+
+  return guids.every((guid) => {
+    const reference = referencesByGuid.get(guid);
+    return (
+      reference != null &&
+      (pointGuids === undefined || pointGuids.get(guid) === reference.l) &&
+      (reference.f === null || reference.f === 0) &&
+      !protectedPoints.has(reference.l)
+    );
+  });
 }
 
 /**

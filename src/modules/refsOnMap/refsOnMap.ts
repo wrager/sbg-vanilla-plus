@@ -2,16 +2,34 @@ import type { IFeatureModule } from '../../core/moduleRegistry';
 import { $, injectStyles, removeStyles } from '../../core/dom';
 import { isRecord } from '../../core/isRecord';
 import { t } from '../../core/l10n';
-import { getOlMap } from '../../core/olMap';
-import type { IOlFeature, IOlMap, IOlLayer, IOlMapEvent, IOlVectorSource } from '../../core/olMap';
+import { createPinchRotateControl, getOlMap } from '../../core/olMap';
+import type {
+  IDragPanControl,
+  IOlFeature,
+  IOlMap,
+  IOlLayer,
+  IOlMapEvent,
+  IOlVectorSource,
+} from '../../core/olMap';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
   buildLockedPointGuids,
   buildFavoritedPointGuids,
   isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
   readFullInventoryReferences,
   readInventoryCache,
+  readValidatedInventoryCache,
   INVENTORY_CACHE_KEY,
 } from '../../core/inventoryCache';
+import {
+  getKeyDeletionBlockedMessage,
+  getKeyDeletionProtectionBlockedMessage,
+  getKeyDeletionVersionBlockedMessage,
+  InventoryDeletionBlockedError,
+  requestInventoryDelete,
+} from '../../core/inventoryDeletion';
+import type { IInventoryReference } from '../../core/inventoryTypes';
 import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import {
@@ -36,6 +54,17 @@ import css from './styles.css?inline';
 const MODULE_ID = 'refsOnMap';
 const REFS_TAB_INDEX = '3';
 const GAME_LAYER_NAMES = ['points', 'lines', 'regions'];
+/*
+ * Векторные слои других модулей SVP, чья геометрия на карте путалась бы с
+ * кружками и выделением ключей.
+ */
+const HIDDEN_SVP_LAYER_NAMES = ['svp-draw-tools', 'svp-star-center-highlight'];
+/*
+ * Класс на body включает CSS-правила скрытия контролов карты в styles.css, чтобы
+ * элементы стека из MutationObserver в core/olControlStack скрывались без подписки
+ * на DOM-мутации в этом модуле.
+ */
+const VIEWER_BODY_CLASS = 'svp-refs-on-map-viewer-open';
 const TEAM_BATCH_SIZE = 5;
 const TEAM_BATCH_DELAY_MS = 100;
 const AMOUNT_ZOOM = 15;
@@ -86,7 +115,6 @@ const STYLE_Z_INDEX_OVERLAY = 4;
 // точка совпадает по цвету с тем, что нативный слой points рисует под
 // нашим, пока мы не знаем команду.
 const NEUTRAL_COLOR = '#666666';
-const INVENTORY_API = '/api/inventory';
 const REFS_TAB_TYPE = 3;
 const INVIEW_URL_PATTERN = /\/api\/inview(\?|$)/;
 
@@ -177,43 +205,6 @@ function maybeToastLegacyMigrationBlock(): boolean {
   return true;
 }
 
-interface IDeleteApiResponse {
-  count?: { total?: number };
-  error?: string;
-}
-
-function isDeleteApiResponse(value: unknown): value is IDeleteApiResponse {
-  return isRecord(value);
-}
-
-async function deleteRefsFromServer(items: Record<string, number>): Promise<IDeleteApiResponse> {
-  // auth-токен передаётся явно, симметрично с inventoryApi.deleteInventoryItems
-  // и migrationApi.postMark. Раньше fetch шёл без Authorization-заголовка и
-  // полагался на cookie/session, но другие точки удаления уже используют
-  // Bearer-токен; согласованность исключает класс ошибок "сервер сменил
-  // механизм auth, refsOnMap молча перестал удалять".
-  const token = localStorage.getItem('auth');
-  if (!token) {
-    return { error: 'Auth token not found' };
-  }
-  const response = await fetch(INVENTORY_API, {
-    method: 'DELETE',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ selection: items, tab: REFS_TAB_TYPE }),
-  });
-  const json: unknown = await response.json();
-  if (isDeleteApiResponse(json) && (json.count !== undefined || json.error !== undefined)) {
-    return json;
-  }
-  // Ответ не распознан (timeout, proxy, новый формат). Возвращаем явную
-  // ошибку, чтобы handleDeleteClick не выполнил success path над пустым {}
-  // и не удалил локальные стопки, которые сервер мог не тронуть.
-  return { error: 'Unrecognized server response' };
-}
-
 /**
  * Синхронизирует inventory-cache после DELETE: полностью удалённые стопки
  * убирает из кэша; частично-удалённые - снижает amount до нового значения.
@@ -301,6 +292,17 @@ let beforeOpenFollow: string | null = null;
 // безусловно добавляет .hidden, и без сохранения prior state restoreGameUi
 // не знает, надо ли отнимать класс.
 let beforeOpenInventoryHidden = false;
+let beforeOpenRegionPickerActive = false;
+let layersHiddenByViewer: IOlLayer[] = [];
+let pinchRotateControl: IDragPanControl | null = null;
+/*
+ * Начался ли последний pointerdown вне bottomStack. OpenLayers вызывает
+ * map.on('click') синхронно внутри pointerup раньше браузерного click: если под
+ * пальцем раскрылся или расширился bottomStack, завершающий click (detail > 0)
+ * прилетает уже в кнопку стека и отменяется в capture-фазе.
+ */
+let pointerDownOutsideBottomStack = false;
+let detachBottomStackPointerTracker: (() => void) | null = null;
 // Персистентный режим защиты своих ключей при массовом удалении. Сохраняется
 // в localStorage (svp_refsOnMap.ownTeamMode), переживает закрытие viewer'а и
 // перезагрузку страницы. До первого showViewer хранит дефолт keepOne. Реальное
@@ -1284,8 +1286,28 @@ function clearSelection(): void {
   updateSelectionUi();
 }
 
+function trackBottomStackPointerOrigin(): () => void {
+  pointerDownOutsideBottomStack = false;
+  const onPointerDown = (event: Event): void => {
+    const target = event.target;
+    pointerDownOutsideBottomStack =
+      bottomStack !== null && (!(target instanceof Node) || !bottomStack.contains(target));
+  };
+  document.addEventListener('pointerdown', onPointerDown, true);
+  return () => {
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    pointerDownOutsideBottomStack = false;
+  };
+}
+
+function suppressOrphanBottomStackClick(event: MouseEvent): void {
+  if (!pointerDownOutsideBottomStack || event.detail === 0) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
 function handleMapClick(event: IOlMapEvent): void {
-  if (!olMap?.forEachFeatureAtPixel) return;
+  if (!olMap?.forEachFeatureAtPixel || !refsSource) return;
   // При перекрытии точек под пикселем клик ВЫБИРАЕТ все, никогда
   // не снимает. Раньше каждая фича toggle'илась независимо, и две
   // перекрывающихся точки переключались "в разные стороны". Снять
@@ -1331,14 +1353,13 @@ function sumAmount(features: IOlFeature[]): number {
  * чтение inventory-cache на вызов: lockedSet/favoritedSet/inventoryTotals
  * строятся из общего массива стопок, чтобы сэкономить на повторных JSON.parse.
  */
-function buildClassificationContext(): {
+function buildClassificationContext(cache: readonly unknown[] = readInventoryCache()): {
   mode: OwnTeamMode;
   playerTeam: number | null;
   lockedPointGuids: ReadonlySet<string>;
   favoritedPointGuids: ReadonlySet<string>;
   inventoryTotals: ReadonlyMap<string, number>;
 } {
-  const cache = readInventoryCache();
   const lockedPointGuids = buildLockedPointGuids(cache);
   const favoritedPointGuids = buildFavoritedPointGuids(cache);
   const inventoryTotals = new Map<string, number>();
@@ -1393,7 +1414,10 @@ function refreshFeatureClassifications(): void {
  * строятся ВСЕ зависимые UI-выводы (счётчики, тост, иконки), чтобы исключить
  * рассинхрон между «что вижу в сводке» / «что удалится» / «что нарисовано».
  */
-function classifySelection(selected: IOlFeature[]): {
+function classifySelection(
+  selected: IOlFeature[],
+  cache?: readonly unknown[],
+): {
   classifications: Map<IOlFeature, IFeatureClassification>;
   lockBucket: IOlFeature[];
   favoriteBucket: IOlFeature[];
@@ -1402,7 +1426,7 @@ function classifySelection(selected: IOlFeature[]): {
   keepOneBucket: IOlFeature[];
   payload: Map<IOlFeature, number>;
 } {
-  const context = buildClassificationContext();
+  const context = buildClassificationContext(cache);
   const classifications = classifyFeatures(selected, context);
   const lockBucket: IOlFeature[] = [];
   const favoriteBucket: IOlFeature[] = [];
@@ -1448,18 +1472,11 @@ function classifySelection(selected: IOlFeature[]): {
   };
 }
 
-/**
- * Pre-flight guards для DELETE. Возвращает true, если все условия выполнены и
- * можно собирать payload; false - если показал тост и удаление надо прервать.
- *
- * Защищаемые инварианты:
- * - protective-mode + загружается команда хотя бы одной выбранной точки -
- *   до резолва точка с team=undefined могла бы попасть в payload.
- * - mix-кэш (часть стопок без поля `f`) - нельзя полагаться на нативный
- *   lock, точка по факту locked может быть удалена вслепую.
- * - protective-mode + playerTeam=null - режим заявлен, выполнить нельзя.
- */
-function validateDeleteAllowed(protectiveMode: boolean): boolean {
+function showKeyDeletionUnavailable(): void {
+  showToast(getKeyDeletionProtectionBlockedMessage(), { type: 'error' });
+}
+
+function validateDeleteAllowed(protectiveMode: boolean, cache: readonly unknown[]): boolean {
   if (maybeToastLegacyMigrationBlock()) return false;
   if (protectiveMode && hasSelectedPointsLoadingTeam()) {
     showToast(
@@ -1470,14 +1487,8 @@ function validateDeleteAllowed(protectiveMode: boolean): boolean {
     );
     return false;
   }
-  if (!isProtectionFlagSupportAvailable(readInventoryCache())) {
-    showToast(
-      t({
-        en: 'Native lock/favorite protection unavailable: server returned no f-flags. Deletion blocked.',
-        ru: 'Нативная защита замочком или звёздочкой недоступна: сервер не отдал поле f. Удаление заблокировано.',
-      }),
-      { type: 'error' },
-    );
+  if (!isProtectionFlagSupportAvailable(cache)) {
+    showKeyDeletionUnavailable();
     return false;
   }
   if (protectiveMode && getPlayerTeam() === null) {
@@ -1495,6 +1506,7 @@ function validateDeleteAllowed(protectiveMode: boolean): boolean {
 
 interface IDeletePlan {
   items: Record<string, number>;
+  pointGuidsByItemGuid: Map<string, string>;
   fullyDeletedGuids: Set<string>;
   partialUpdates: Map<string, number>;
   pointsInPayload: Set<string>;
@@ -1508,6 +1520,7 @@ interface IDeletePlan {
  */
 function buildDeletePlan(payload: Map<IOlFeature, number>): IDeletePlan {
   const items: Record<string, number> = {};
+  const pointGuidsByItemGuid = new Map<string, string>();
   const fullyDeletedGuids = new Set<string>();
   const partialUpdates = new Map<string, number>();
   const pointsInPayload = new Set<string>();
@@ -1520,13 +1533,21 @@ function buildDeletePlan(payload: Map<IOlFeature, number>): IDeletePlan {
     const amount = getAmount(feature);
     if (typeof id !== 'string' || amount <= 0) continue;
     items[id] = deleteAmount;
+    if (guid !== null) pointGuidsByItemGuid.set(id, guid);
     if (deleteAmount >= amount) {
       fullyDeletedGuids.add(id);
     } else {
       partialUpdates.set(id, amount - deleteAmount);
     }
   }
-  return { items, fullyDeletedGuids, partialUpdates, pointsInPayload, overallToDelete };
+  return {
+    items,
+    pointGuidsByItemGuid,
+    fullyDeletedGuids,
+    partialUpdates,
+    pointsInPayload,
+    overallToDelete,
+  };
 }
 
 /**
@@ -1570,14 +1591,20 @@ async function handleDeleteClick(): Promise<void> {
   const selected = refsSource.getFeatures().filter(isFeatureSelected);
   if (selected.length === 0) return;
 
+  if (!isSbgVersionVerified()) {
+    showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
+    return;
+  }
+
   const protectiveMode = ownTeamMode === 'keep' || ownTeamMode === 'keepOne';
-  if (!validateDeleteAllowed(protectiveMode)) return;
+  const cache = readInventoryCache();
+  if (!validateDeleteAllowed(protectiveMode, cache)) return;
 
   // Единый источник: классификатор делит выделение на bucket'ы lock / favorite /
   // own / unknown / keepOne и собирает DELETE-payload. UI-сводка уже использует
   // тот же путь, поэтому "что вижу" = "что удалится".
   const { lockBucket, favoriteBucket, ownBucket, unknownBucket, keepOneBucket, payload } =
-    classifySelection(selected);
+    classifySelection(selected, cache);
 
   if (payload.size === 0) {
     showToast(
@@ -1600,37 +1627,62 @@ async function handleDeleteClick(): Promise<void> {
   // до завершения try/finally - сервер получает один DELETE.
   const trashWasDisabled = trashButton?.disabled ?? false;
   if (trashButton) trashButton.disabled = true;
+  let activePlan = plan;
 
   try {
-    // Race-protection: между confirm() и DELETE кэш мог обновиться -
-    // пользователь параллельно нажал нативный замочек или звёздочку,
-    // или сервер прислал обновлённый кэш с новым `f` в ответе на другой
-    // запрос (discover, marks). На mix-кэше после confirm блокируем
-    // целиком, симметрично с pre-confirm guard.
-    if (!isProtectionFlagSupportAvailable(readInventoryCache())) {
+    if (!isSbgVersionVerified()) {
+      showToast(getKeyDeletionVersionBlockedMessage(), { type: 'error' });
+      return;
+    }
+    const freshCache = readValidatedInventoryCache();
+    if (freshCache === null || isReferenceProtectionBlocked(freshCache)) {
+      showKeyDeletionUnavailable();
+      return;
+    }
+
+    const freshRefsByGuid = new Map<string, IInventoryReference | 'duplicate'>();
+    for (const item of freshCache) {
+      if (!isInventoryReference(item)) continue;
+      freshRefsByGuid.set(item.g, freshRefsByGuid.has(item.g) ? 'duplicate' : item);
+    }
+
+    const presentSelected: IOlFeature[] = [];
+    for (const feature of selected) {
+      const id = feature.getId();
+      const pointGuid = getPointGuid(feature);
+      if (typeof id !== 'string' || pointGuid === null) continue;
+      const freshRef = freshRefsByGuid.get(id);
+      if (freshRef === 'duplicate' || (freshRef !== undefined && freshRef.l !== pointGuid)) {
+        showKeyDeletionUnavailable();
+        return;
+      }
+      if (freshRef === undefined || freshRef.a <= 0) {
+        refsSource.removeFeature?.(feature);
+        continue;
+      }
+      if (freshRef.a < getAmount(feature)) {
+        feature.set?.('amount', freshRef.a);
+      }
+      presentSelected.push(feature);
+    }
+
+    if (presentSelected.length === 0) {
       showToast(
         t({
-          en: 'Native lock/favorite protection unavailable: server returned no f-flags. Deletion blocked.',
-          ru: 'Нативная защита замочком или звёздочкой недоступна: сервер не отдал поле f. Удаление заблокировано.',
+          en: 'Selected keys are no longer in inventory.',
+          ru: 'Выбранных ключей больше нет в инвентаре.',
         }),
-        { type: 'error' },
       );
       return;
     }
+
     // Удержание однонаправленное: берём fresh classifier и удаляем точки, которые
     // СТАЛИ удержанными за время confirm. Обратный race (lock/favorite сняли,
     // /api/inview принёс свою команду unknown-точке, между confirm и DELETE
     // изменился ownTeamMode) НЕ возвращает точку в payload: пользователь делал
     // confirm в той картине, что эта точка удержана, удалять её без явного
     // подтверждения нельзя.
-    //
-    // Раньше фильтр учитывал только lock/favorite-bucket'ы; точка, ставшая
-    // удержанной через own-team/unknown/keepOne (например, /api/point-hook
-    // принёс команду игрока), оставалась в исходном payload и удалялась мимо
-    // подтверждённой картины. Теперь берём пересечение исходного payload (то,
-    // что пользователь подтверждал) и fresh.payload (актуальные deletable
-    // стопки): любой fresh non-deletable bucket автоматически выпадает.
-    const fresh = classifySelection(selected);
+    const fresh = classifySelection(presentSelected, freshCache);
     const originalGuids = new Set<string>();
     for (const feature of payload.keys()) {
       const guid = getPointGuid(feature);
@@ -1654,25 +1706,28 @@ async function handleDeleteClick(): Promise<void> {
       return;
     }
     const freshPlan = buildDeletePlan(filteredPayload);
-    const response = await deleteRefsFromServer(freshPlan.items);
-    if (response.error) {
-      console.error(`[SVP] ${MODULE_ID}: deletion error:`, response.error);
-      showToast(
-        buildPostDeleteToast(0, 0, freshPlan.overallToDelete, freshPlan.pointsInPayload.size),
-        { type: 'error' },
-      );
-      return;
-    }
-    applyDeletionLocally(refsSource, filteredPayload, freshPlan, response.count?.total);
+    activePlan = freshPlan;
+    const result = await requestInventoryDelete({
+      tab: REFS_TAB_TYPE,
+      selection: freshPlan.items,
+      expectedReferencePoints: freshPlan.pointGuidsByItemGuid,
+    });
+    applyDeletionLocally(refsSource, filteredPayload, freshPlan, result.total);
     showToast(
       buildPostDeleteToast(freshPlan.overallToDelete, freshPlan.pointsInPayload.size, 0, 0),
     );
     updateSelectionUi();
   } catch (error) {
-    console.error(`[SVP] ${MODULE_ID}: deletion failed:`, error);
-    showToast(buildPostDeleteToast(0, 0, plan.overallToDelete, plan.pointsInPayload.size), {
-      type: 'error',
-    });
+    if (error instanceof InventoryDeletionBlockedError) {
+      showToast(getKeyDeletionBlockedMessage(error.reason), { type: 'error' });
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[SVP] ${MODULE_ID}: deletion error:`, message);
+    showToast(
+      buildPostDeleteToast(0, 0, activePlan.overallToDelete, activePlan.pointsInPayload.size),
+      { type: 'error' },
+    );
   } finally {
     if (trashButton) trashButton.disabled = trashWasDisabled;
     // updateSelectionUi пересчитает disabled на основе нового selection
@@ -1890,11 +1945,23 @@ function resetTeamLoadState(): void {
 
 function setGameLayersVisible(visible: boolean): void {
   if (!olMap) return;
+  if (visible) {
+    for (const layer of layersHiddenByViewer) {
+      layer.setVisible?.(true);
+    }
+    layersHiddenByViewer = [];
+    return;
+  }
+  layersHiddenByViewer = [];
   for (const layer of olMap.getLayers().getArray()) {
     const name = layer.get('name');
-    if (typeof name === 'string' && GAME_LAYER_NAMES.some((n) => name.startsWith(n))) {
-      layer.setVisible?.(visible);
-    }
+    if (typeof name !== 'string') continue;
+    const isGameLayer = GAME_LAYER_NAMES.some((prefix) => name.startsWith(prefix));
+    const isHiddenSvpLayer = HIDDEN_SVP_LAYER_NAMES.includes(name);
+    if (!isGameLayer && !isHiddenSvpLayer) continue;
+    if (layer.getVisible?.() === false) continue;
+    layer.setVisible?.(false);
+    layersHiddenByViewer.push(layer);
   }
 }
 
@@ -1908,8 +1975,11 @@ function restoreFollowMode(): void {
   if (beforeOpenFollow === null) {
     // До showViewer ключ 'follow' отсутствовал. disableFollowMode записал
     // 'false', что для будущих сессий выглядит как явный выбор игрока.
-    // Восстанавливаем исходное состояние через removeItem.
+    // Восстанавливаем исходное состояние через removeItem и включаем флажок
+    // (при отсутствующем ключе игра считает слежение включённым).
     localStorage.removeItem('follow');
+    const checkbox = document.querySelector('#toggle-follow');
+    if (checkbox instanceof HTMLInputElement) checkbox.checked = true;
   } else if (beforeOpenFollow !== 'false') {
     localStorage.setItem('follow', beforeOpenFollow);
     const checkbox = document.querySelector('#toggle-follow');
@@ -1939,6 +2009,27 @@ function hideGameUi(): void {
 
   const layers = document.getElementById('layers');
   if (layers instanceof HTMLElement) layers.style.display = 'none';
+
+  /*
+   * При активном .region-picker игровой map.on('click') показывает тост подсчёта
+   * регионов на каждый тап даже при скрытом слое regions, а сама кнопка в viewer
+   * скрыта через CSS. Временно выключаем режим штатным кликом и возвращаем при выходе.
+   */
+  const regionPicker = $('.region-picker');
+  beforeOpenRegionPickerActive =
+    regionPicker instanceof HTMLElement && regionPicker.classList.contains('active');
+  if (beforeOpenRegionPickerActive && regionPicker instanceof HTMLElement) {
+    regionPicker.click();
+  }
+
+  const drawToolsClose = $(
+    '.svp-draw-tools-toolbar.svp-draw-tools-toolbar-open .svp-draw-tools-close-button',
+  );
+  if (drawToolsClose instanceof HTMLElement) {
+    drawToolsClose.click();
+  }
+
+  document.body.classList.add(VIEWER_BODY_CLASS);
 }
 
 function restoreGameUi(): void {
@@ -1961,6 +2052,16 @@ function restoreGameUi(): void {
 
   const layers = document.getElementById('layers');
   if (layers instanceof HTMLElement) layers.style.display = '';
+
+  document.body.classList.remove(VIEWER_BODY_CLASS);
+
+  if (beforeOpenRegionPickerActive) {
+    beforeOpenRegionPickerActive = false;
+    const regionPicker = $('.region-picker');
+    if (regionPicker instanceof HTMLElement && !regionPicker.classList.contains('active')) {
+      regionPicker.click();
+    }
+  }
 }
 
 // ── viewer ───────────────────────────────────────────────────────────────────
@@ -1998,6 +2099,8 @@ function showViewer(): void {
 
   disableFollowMode();
   view.setRotation(0);
+  pinchRotateControl = createPinchRotateControl(olMap);
+  pinchRotateControl.disable();
   hideGameUi();
   setGameLayersVisible(false);
 
@@ -2068,6 +2171,9 @@ function showViewer(): void {
   // флаг inviewHookEnabled.
   inviewHookEnabled = true;
 
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = trackBottomStackPointerOrigin();
+
   mapClickHandler = handleMapClick;
   olMap.on?.('click', mapClickHandler);
 
@@ -2097,6 +2203,8 @@ function hideViewer(): void {
   // перечитает её через loadRefsOnMapSettings.
   hideProgress();
   resetTeamLoadState();
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   // teamCache очищается между сессиями viewer: точка могла быть перекапчурена
   // другой командой, пока viewer был закрыт. Повторный showViewer загрузит
   // команды заново через /inview-hook и active pull. Цена - повторные fetch
@@ -2119,6 +2227,8 @@ function hideViewer(): void {
   updateSelectionUi();
 
   setGameLayersVisible(true);
+  pinchRotateControl?.restore();
+  pinchRotateControl = null;
   restoreGameUi();
 
   if (closeButton) closeButton.style.display = 'none';
@@ -2450,6 +2560,7 @@ export const refsOnMap: IFeatureModule = {
           bottomStack = document.createElement('div');
           bottomStack.className = 'svp-refs-on-map-bottom-stack';
           bottomStack.style.display = 'none';
+          bottomStack.addEventListener('click', suppressOrphanBottomStackClick, true);
           document.body.appendChild(bottomStack);
 
           trashButton = createTrashButton(() => {
@@ -2528,6 +2639,11 @@ function cleanupEnableSideEffects(): void {
   inviewHookEnabled = false;
   ownTeamMode = 'keepOne';
   viewMoveHandler = null;
+  layersHiddenByViewer = [];
+  pinchRotateControl = null;
+  beforeOpenRegionPickerActive = false;
+  detachBottomStackPointerTracker?.();
+  detachBottomStackPointerTracker = null;
   resetTeamLoadState();
 
   if (olMap && refsLayer) {
@@ -2588,6 +2704,7 @@ function cleanupEnableSideEffects(): void {
   selectionInfoToDeleteRow = null;
 
   if (bottomStack) {
+    bottomStack.removeEventListener('click', suppressOrphanBottomStackClick, true);
     bottomStack.remove();
     bottomStack = null;
   }
