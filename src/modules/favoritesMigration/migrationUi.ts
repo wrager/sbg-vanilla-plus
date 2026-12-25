@@ -1,4 +1,10 @@
-import { readFullInventoryReferences } from '../../core/inventoryCache';
+import { isSbgVersionVerified } from '../../core/gameVersion';
+import {
+  isReferenceProtectionBlocked,
+  readFullInventoryReferences,
+  readValidatedInventoryCache,
+} from '../../core/inventoryCache';
+import { getFavoritesMigrationBlockedMessage } from '../../core/inventoryDeletion';
 import { t } from '../../core/l10n';
 import type { ILocalizedString } from '../../core/l10n';
 import { showToast } from '../../core/toast';
@@ -540,6 +546,15 @@ function setCloseDisabled(panelElement: HTMLElement, disabled: boolean): void {
 
 async function runFlow(flag: MigrationFlag, panelElement: HTMLElement): Promise<void> {
   if (migrationInProgress) return;
+  if (!isSbgVersionVerified()) {
+    showToast(getFavoritesMigrationBlockedMessage('version'), { type: 'error' });
+    return;
+  }
+  const cache = readValidatedInventoryCache();
+  if (cache === null || isReferenceProtectionBlocked(cache)) {
+    showToast(getFavoritesMigrationBlockedMessage('protection'), { type: 'error' });
+    return;
+  }
   migrationInProgress = true;
   setActionsDisabled(panelElement, true);
   setCloseDisabled(panelElement, true);

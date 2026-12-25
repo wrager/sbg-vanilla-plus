@@ -5,7 +5,7 @@ import {
   isInventoryBroom,
   isInventoryItem,
 } from '../../core/inventoryTypes';
-import { parseInventoryCache } from './inventoryParser';
+import { readInventoryCache } from '../../core/inventoryCache';
 import * as cleanupCalculatorModule from './cleanupCalculator';
 import type { ICleanupLimits } from './cleanupSettings';
 import { saveCleanupSettings, defaultCleanupSettings } from './cleanupSettings';
@@ -13,7 +13,13 @@ import { inventoryCleanup, uninstallDiscoverFetchHookForTest } from './inventory
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { registerModules } from '../../core/moduleRegistry';
 import * as refsHighlightSyncModule from '../../core/refsHighlightSync';
-import * as toastModule from '../../core/toast';
+import {
+  installGameVersionCapture,
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
+import * as toast from '../../core/toast';
 import {
   loadFavorites,
   resetForTests as resetFavoritesStoreForTests,
@@ -115,57 +121,6 @@ describe('isInventoryItem', () => {
 
   test('rejects non-object', () => {
     expect(isInventoryItem(42)).toBe(false);
-  });
-});
-
-// --- inventoryParser ---
-
-describe('parseInventoryCache', () => {
-  afterEach(() => {
-    localStorage.removeItem('inventory-cache');
-  });
-
-  test('returns empty array when no cache', () => {
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('returns empty array for invalid JSON', () => {
-    localStorage.setItem('inventory-cache', 'not-json');
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('returns empty array for non-array JSON', () => {
-    localStorage.setItem('inventory-cache', '{"a":1}');
-    expect(parseInventoryCache()).toEqual([]);
-  });
-
-  test('filters out invalid items', () => {
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'valid', t: 1, l: 5, a: 3 },
-        { invalid: true },
-        { g: 'also-valid', t: 3, l: 'point', a: 1 },
-      ]),
-    );
-    const result = parseInventoryCache();
-    expect(result).toHaveLength(2);
-    expect(result[0].g).toBe('valid');
-    expect(result[1].g).toBe('also-valid');
-  });
-
-  test('parses all item types', () => {
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'c1', t: 1, l: 3, a: 10 },
-        { g: 'k1', t: 2, l: 7, a: 5 },
-        { g: 'r1', t: 3, l: 'pg', a: 2 },
-        { g: 'b1', t: 4, l: 0, a: 1 },
-      ]),
-    );
-    const result = parseInventoryCache();
-    expect(result).toHaveLength(4);
   });
 });
 
@@ -727,7 +682,7 @@ describe('calculateDeletions', () => {
         { g: 'r-both', t: 3, l: 'p-both', a: 5, f: 3 },
       ]),
     );
-    const items = parseInventoryCache();
+    const items = readInventoryCache();
     const result = calculateDeletions(items, limits);
     expect(result).toEqual([
       { guid: 'r-null', type: 3, level: null, amount: 3, pointGuid: 'p-null' },
@@ -735,22 +690,32 @@ describe('calculateDeletions', () => {
     localStorage.removeItem('inventory-cache');
   });
 
-  test('fast mode (SBG 0.7.2): блокирует удаление ключей на миксе f: null и f: undefined', () => {
-    const limits = unlimitedLimits();
-    limits.referencesMode = 'fast';
-    limits.referencesFastLimit = 0;
-    localStorage.setItem(
-      'inventory-cache',
-      JSON.stringify([
-        { g: 'r-null', t: 3, l: 'p-null', a: 5, f: null },
-        { g: 'r-legacy', t: 3, l: 'p-legacy', a: 3 },
-      ]),
-    );
-    const items = parseInventoryCache();
-    const result = calculateDeletions(items, limits);
-    expect(result).toEqual([]);
-    localStorage.removeItem('inventory-cache');
-  });
+  test.each([
+    { label: 'отсутствие поля f', brokenItem: { g: 'r-legacy', t: 3, l: 'p-same', a: 3 } },
+    {
+      label: 'повреждённое поле f у второй стопки той же точки',
+      brokenItem: { g: 'r-bad', t: 3, l: 'p-same', a: 2, f: 'lock' },
+    },
+    {
+      label: 'повреждённая запись t=3 без количества',
+      brokenItem: { g: 'r-bad', t: 3, l: 'p-same' },
+    },
+  ])(
+    'fast mode (SBG 0.7.2): блокирует удаление ключей на смеси валидного и проблемного ключа одной точки ($label)',
+    ({ brokenItem }) => {
+      const limits = unlimitedLimits();
+      limits.referencesMode = 'fast';
+      limits.referencesFastLimit = 0;
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([{ g: 'r-null', t: 3, l: 'p-same', a: 5, f: null }, brokenItem]),
+      );
+      const items = readInventoryCache();
+      const result = calculateDeletions(items, limits);
+      expect(result).toEqual([]);
+      localStorage.removeItem('inventory-cache');
+    },
+  );
 });
 
 // --- formatDeletionSummary ---
@@ -850,6 +815,7 @@ describe('inventoryCleanup module', () => {
 
   beforeEach(() => {
     deleteTotalResponse = 100;
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
     originalFetch = window.fetch;
     fetchMock = jest.fn((input: RequestInfo | URL) => {
       const url =
@@ -873,6 +839,7 @@ describe('inventoryCleanup module', () => {
     jest.useRealTimers();
     jest.restoreAllMocks();
     registerModules([]);
+    resetDetectedVersionForTest();
     resetFavoritesStoreForTests();
     document.body.innerHTML = '';
     localStorage.clear();
@@ -1602,6 +1569,344 @@ describe('inventoryCleanup module', () => {
     expect(refSpan.getAttribute('data-has')).toBe('1');
   });
 
+  const blockedKeysToast =
+    'Удаление ключей отключено: не удалось проверить защиту замочком и звёздочкой.';
+
+  test.each([4, 'lock', { locked: true }])(
+    'неизвестный f=%p блокирует удаление ключей, а ядра очищаются и остальные записи сохраняются',
+    async (unknownFlag) => {
+      setupInventoryDom(2955);
+      jest.spyOn(console, 'log').mockImplementation();
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 2;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 0;
+      saveCleanupSettings(settings);
+      const preservedItems = [
+        { g: 'marked', t: 3, l: 'point', a: 2, f: unknownFlag },
+        { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+        { g: 'unrelated', t: 3, l: 'other-point', a: 4, f: 0 },
+        ...[5, 6, 7, 99].map((type) => ({ g: `special-${type}`, t: type, l: 1, a: 3 })),
+      ];
+      const core = { g: 'c5', t: 1, l: 5, a: 7 };
+      simulateInventoryCacheWrite([core, ...preservedItems]);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toEqual([
+        [
+          '/api/inventory',
+          expect.objectContaining({ method: 'DELETE', body: '{"selection":{"c5":5},"tab":1}' }),
+        ],
+      ]);
+      expect(localStorage.getItem('inventory-cache')).toBe(
+        JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
+      );
+      expect(showToast).toHaveBeenCalledWith(blockedKeysToast, { type: 'error' });
+    },
+  );
+
+  test('показывает тост о пропуске ключей один раз за сессию, включая перезапуск модуля', async () => {
+    setupInventoryDom(2955);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+    const settings = defaultCleanupSettings();
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const items = [
+      { g: 'marked', t: 3, l: 'point', a: 2, f: { locked: true } },
+      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+    ];
+    simulateInventoryCacheWrite(items);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    void inventoryCleanup.disable();
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
+    expect(showToast.mock.calls).toEqual([[blockedKeysToast, { type: 'error' }]]);
+  });
+
+  test('изменение формата ключей во время удаления ядер сохраняет результат удаления ядер', async () => {
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const core = { g: 'c5', t: 1, l: 5, a: 7 };
+    const keys = [
+      { g: 'marked', t: 3, l: 'point', a: 2, f: 2 },
+      { g: 'unmarked', t: 3, l: 'other-point', a: 3, f: null },
+    ];
+    const changedKeys = [{ ...keys[0], f: 'lock' }, keys[1]];
+    simulateInventoryCacheWrite([core, ...keys]);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/inventory' && init?.body === '{"selection":{"c5":5},"tab":1}') {
+        simulateInventoryCacheWrite([core, ...changedKeys]);
+        return Promise.resolve(makeJsonResponse({ count: { total: 2950 } }));
+      }
+      return Promise.resolve(makeJsonResponse({ count: { total: 2947 } }));
+    });
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+    expect(localStorage.getItem('inventory-cache')).toBe(
+      JSON.stringify([{ ...core, a: 2 }, ...changedKeys]),
+    );
+    expect(invElement.textContent).toBe('2950');
+    expect(showToast.mock.calls).toEqual([
+      ['Очистка (5): Я5 ×5'],
+      [blockedKeysToast, { type: 'error' }],
+    ]);
+  });
+
+  test('новая версия в ответе удаления ядер отменяет оставшиеся запросы и показывает тост с новой версией', async () => {
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    settings.limits.catalysers[5] = 0;
+    settings.limits.referencesMode = 'fast';
+    settings.limits.referencesFastLimit = 0;
+    saveCleanupSettings(settings);
+    const core = { g: 'c5', t: 1, l: 5, a: 7 };
+    const preservedItems = [
+      { g: 'cat5', t: 2, l: 5, a: 7 },
+      { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+    ];
+    simulateInventoryCacheWrite([core, ...preservedItems]);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/inventory' && init?.body === '{"selection":{"c5":5},"tab":1}') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: { total: 2950 } }), {
+            headers: { 'x-sbg-version': '99.0.0' },
+          }),
+        );
+      }
+      return Promise.resolve(makeJsonResponse({ loot: [] }));
+    });
+    installGameVersionCapture();
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+    expect(localStorage.getItem('inventory-cache')).toBe(
+      JSON.stringify([{ ...core, a: 2 }, ...preservedItems]),
+    );
+    expect(invElement.textContent).toBe('2950');
+    expect(showToast.mock.calls).toEqual([
+      ['Очистка (5): Co5 ×5'],
+      ['Inventory auto-cleanup disabled: game version 99.0.0 is not supported.', { type: 'error' }],
+    ]);
+  });
+
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Inventory auto-cleanup disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'версия $version блокирует всю автоочистку и показывает тост один раз за сессию',
+    async ({ version, expectedMessage }) => {
+      setDetectedVersionForTest(version);
+      const { invElement } = setupInventoryDom(2955);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      settings.limits.catalysers[5] = 0;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 0;
+      saveCleanupSettings(settings);
+      const items = [
+        { g: 'c5', t: 1, l: 5, a: 7 },
+        { g: 'cat5', t: 2, l: 5, a: 7 },
+        { g: 'unmarked', t: 3, l: 'point', a: 3, f: null },
+      ];
+      simulateInventoryCacheWrite(items);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+      void inventoryCleanup.disable();
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(0);
+      expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(items));
+      expect(invElement.textContent).toBe('2955');
+      expect(showToast.mock.calls).toEqual([[expectedMessage, { type: 'error' }]]);
+    },
+  );
+
+  test('на неподдерживаемой версии без настроенных лимитов автоочистки тост не показывается', async () => {
+    setDetectedVersionForTest('99.0.0');
+    setupInventoryDom(2955);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    saveCleanupSettings(defaultCleanupSettings());
+    const items = [{ g: 'c5', t: 1, l: 5, a: 7 }];
+    simulateInventoryCacheWrite(items);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  test('на неподдерживаемой версии тост не показывается при достаточных свободных слотах и срабатывает при достижении порога', async () => {
+    setDetectedVersionForTest('99.0.0');
+    const { invElement } = setupInventoryDom(2800);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 0;
+    saveCleanupSettings(settings);
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast).not.toHaveBeenCalled();
+
+    invElement.textContent = '2955';
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(0);
+    expect(showToast.mock.calls).toEqual([
+      ['Inventory auto-cleanup disabled: game version 99.0.0 is not supported.', { type: 'error' }],
+    ]);
+  });
+
+  test('после стартового таймаута null и восстановления до поддерживаемой версии смена на 99.0.0 показывает новый тост', async () => {
+    setDetectedVersionForTest(null);
+    const { invElement } = setupInventoryDom(2955);
+    jest.spyOn(console, 'log').mockImplementation();
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    const settings = defaultCleanupSettings();
+    settings.limits.cores[5] = 2;
+    saveCleanupSettings(settings);
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+
+    void inventoryCleanup.enable();
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast.mock.calls).toEqual([
+      ['Inventory auto-cleanup disabled: game version could not be determined.', { type: 'error' }],
+    ]);
+
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(inventoryDeleteCalls()).toHaveLength(1);
+
+    invElement.textContent = '2955';
+    simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }]);
+    setDetectedVersionForTest('99.0.0');
+    await simulateDiscoverAndCacheWrite();
+    await flushPromises();
+    expect(showToast).toHaveBeenLastCalledWith(
+      'Inventory auto-cleanup disabled: game version 99.0.0 is not supported.',
+      { type: 'error' },
+    );
+  });
+
+  test('nativeGarbageGuard включается только при подтверждённой версии и снимается при переходе на неподдерживаемую', () => {
+    const fieldset = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Garbage';
+    fieldset.appendChild(legend);
+    const usegrb = document.createElement('input');
+    usegrb.type = 'checkbox';
+    usegrb.setAttribute('data-setting', 'usegrb');
+    fieldset.appendChild(usegrb);
+    document.body.appendChild(fieldset);
+
+    const settingsPostCalls = (): unknown[][] =>
+      (fetchMock.mock.calls as unknown[][]).filter((call) =>
+        String(call[0]).includes('/api/settings'),
+      );
+
+    setDetectedVersionForTest('99.0.0');
+    void inventoryCleanup.enable();
+    expect(settingsPostCalls()).toHaveLength(0);
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).toBeNull();
+    void inventoryCleanup.disable();
+
+    setDetectedVersionForTest(null);
+    void inventoryCleanup.enable();
+    expect(settingsPostCalls()).toHaveLength(0);
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+    expect(settingsPostCalls()).toHaveLength(1);
+    expect(usegrb.hasAttribute('disabled')).toBe(true);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).not.toBeNull();
+
+    setDetectedVersionForTest('99.0.0');
+    expect(usegrb.hasAttribute('disabled')).toBe(false);
+    expect(fieldset.querySelector('.svp-garbage-disabled-note')).toBeNull();
+  });
+
+  test.each([
+    { mode: 'off', limit: 0, withKeys: true },
+    { mode: 'slow', limit: 0, withKeys: true },
+    { mode: 'fast', limit: -1, withKeys: true },
+    { mode: 'fast', limit: 0, withKeys: false },
+  ] satisfies { mode: ICleanupLimits['referencesMode']; limit: number; withKeys: boolean }[])(
+    'проверка отметок не мешает очистке в $mode с лимитом $limit, с ключами: $withKeys',
+    async ({ mode, limit, withKeys }) => {
+      setupInventoryDom(2955);
+      jest.spyOn(console, 'log').mockImplementation();
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      localStorage.setItem('settings', JSON.stringify({ lang: 'ru' }));
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 0;
+      settings.limits.referencesMode = mode;
+      settings.limits.referencesFastLimit = limit;
+      saveCleanupSettings(settings);
+      const keyItems = withKeys ? [{ g: 'marked', t: 3, l: 'point', a: 2, f: 'lock' }] : [];
+      simulateInventoryCacheWrite([{ g: 'c5', t: 1, l: 5, a: 7 }, ...keyItems]);
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+      expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(keyItems));
+      expect(showToast).not.toHaveBeenCalledWith(blockedKeysToast, { type: 'error' });
+    },
+  );
+
   // Регрессия на гонку snapshot: bootstrap.initModules запускает init модулей
   // параллельно. inventoryCleanup.enable() уже работает, а favoritesMigration.init()
   // (await loadFavorites) ещё не закончил. Без guard'а первый discover в этом
@@ -1866,7 +2171,7 @@ describe('inventoryCleanup module', () => {
     beforeEach(() => {
       consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
       consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
-      showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      showToastSpy = jest.spyOn(toast, 'showToast').mockImplementation();
       syncRefsSpy = jest
         .spyOn(refsHighlightSyncModule, 'syncRefsCountForPoints')
         .mockResolvedValue();
@@ -2273,6 +2578,75 @@ describe('inventoryCleanup module', () => {
       await simulateDiscoverAndCacheWrite();
       await flushPromises();
       expect(inventoryDeleteCalls()).toHaveLength(2);
+    });
+
+    test('не удаляет ключи ниже лимита и учитывает в тосте только подтверждённые группы, если запас ключей уменьшился во время удаления ядер', async () => {
+      const firstDeleteDeferred: { resolve: ((response: Response) => void) | null } = {
+        resolve: null,
+      };
+      let inventoryCallIndex = 0;
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = extractRequestUrl(input);
+        if (url.includes('/api/inventory')) {
+          inventoryCallIndex++;
+          if (inventoryCallIndex === 1) {
+            return new Promise<Response>((resolve) => {
+              firstDeleteDeferred.resolve = resolve;
+            });
+          }
+          return Promise.resolve(makeJsonResponse({ count: { total: 2943 } }));
+        }
+        if (url.includes('/api/discover')) {
+          return Promise.resolve(makeJsonResponse({ loot: [] }));
+        }
+        return Promise.resolve(makeJsonResponse({}));
+      });
+
+      setupInventoryDom(2950, 3000);
+      const settings = defaultCleanupSettings();
+      settings.limits.cores[5] = 10;
+      settings.limits.referencesMode = 'fast';
+      settings.limits.referencesFastLimit = 3;
+      saveCleanupSettings(settings);
+      setLockMigrationDone();
+
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'c5', t: 1, l: 5, a: 15 },
+          { g: 'r1', t: 3, l: 'p1', a: 5, f: null },
+        ]),
+      );
+
+      void inventoryCleanup.enable();
+      await simulateDiscoverAndCacheWrite();
+      await flushPromises();
+
+      expect(inventoryDeleteCalls()).toHaveLength(1);
+
+      // Пока сервер удаляет ядра, игрок потратил один ключ на линию (осталось 4 при лимите 3).
+      simulateInventoryCacheWrite([
+        { g: 'c5', t: 1, l: 5, a: 15 },
+        { g: 'r1', t: 3, l: 'p1', a: 4, f: null },
+      ]);
+
+      if (!firstDeleteDeferred.resolve) throw new Error('firstDeleteDeferred was not assigned');
+      firstDeleteDeferred.resolve(makeJsonResponse({ count: { total: 2944 } }));
+      await flushPromises();
+
+      const calls = inventoryDeleteCalls();
+      expect(calls).toHaveLength(2);
+      expect(parseDeleteCallBody(calls[1])).toEqual({
+        tab: 3,
+        selection: { r1: 1 },
+      });
+      expect(readRawInventoryCache()).toEqual([
+        { g: 'c5', t: 1, l: 5, a: 10 },
+        { g: 'r1', t: 3, l: 'p1', a: 3, f: null },
+      ]);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith('Очистка (6): Co5 ×5, Ref ×1');
     });
 
     test('при частичном сбое HTTP 429 после записи старого снимка игры сохраняет списание первой группы и новую отметку без повторного удаления', async () => {

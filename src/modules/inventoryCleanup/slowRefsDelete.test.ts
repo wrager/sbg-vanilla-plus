@@ -1,4 +1,9 @@
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 import type { IRefByGuid } from './slowRefsDelete';
 import {
   calculateSlowDeletions,
@@ -10,6 +15,7 @@ import {
 import type { IDeletionEntry } from './cleanupCalculator';
 import { calculateDeletions } from './cleanupCalculator';
 import { registerModules as registerModulesForTest } from '../../core/moduleRegistry';
+import * as toast from '../../core/toast';
 import {
   loadFavorites as loadFavoritesForTest,
   resetForTests as resetFavoritesStoreForTests,
@@ -282,9 +288,11 @@ let mockFetchFunction: jest.Mock;
 beforeEach(() => {
   mockFetchFunction = jest.fn();
   globalThis.fetch = mockFetchFunction;
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
 });
 
 afterEach(() => {
+  resetDetectedVersionForTest();
   // Убираем мок: в jsdom fetch изначально не определён.
   globalThis.fetch = undefined as unknown as typeof fetch;
 });
@@ -707,6 +715,187 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     localStorage.clear();
     registerModulesForTest([]);
     resetFavoritesStoreForTests();
+    jest.restoreAllMocks();
+  });
+
+  async function prepareSlowDeletion(cache: string): Promise<HTMLButtonElement> {
+    setSlowSettings();
+    setPlayerTeam(1);
+    setLockMigrationDone();
+    localStorage.setItem('auth', 'test-token');
+    localStorage.setItem('inventory-cache', cache);
+    makeBar();
+    await loadFavoritesForTest();
+    installSlowRefsDelete();
+    const button = getButton();
+    if (!button) throw new Error('button missing');
+    return button;
+  }
+
+  const openKeys = { g: 'r1', t: 3, l: 'point-1', a: 6, f: null };
+
+  function mockSlowDeletionRequests(): void {
+    mockFetchFunction.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify(
+            init?.method === 'DELETE' ? { count: { total: 100 } } : { data: { te: 1 } },
+          ),
+        ),
+      ),
+    );
+  }
+
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Key deletion disabled: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Key deletion disabled: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'неподтверждённая версия $version блокирует ручное удаление с тостом ошибки',
+    async ({ version, expectedMessage }) => {
+      setDetectedVersionForTest(version);
+      const cache = JSON.stringify([openKeys]);
+      const button = await prepareSlowDeletion(cache);
+      const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      mockSlowDeletionRequests();
+
+      button.click();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(mockFetchFunction).not.toHaveBeenCalled();
+      expect(showToast).toHaveBeenCalledWith(expectedMessage, { duration: 5000, type: 'error' });
+      expect(localStorage.getItem('inventory-cache')).toBe(cache);
+
+      if (version === null) {
+        setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
+        button.click();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        expect(mockFetchFunction).toHaveBeenCalledWith(
+          '/api/inventory',
+          expect.objectContaining({ method: 'DELETE' }),
+        );
+      }
+    },
+  );
+
+  test.each([4, 'lock', { locked: true }])(
+    'режим "Медленно" блокирует удаление при неизвестном флаге %p',
+    async (flag) => {
+      const cache = JSON.stringify([openKeys, { ...openKeys, g: 'r2', f: flag }]);
+      const button = await prepareSlowDeletion(cache);
+      const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      mockSlowDeletionRequests();
+
+      try {
+        button.click();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        expect(confirmSpy).not.toHaveBeenCalled();
+        expect(mockFetchFunction).not.toHaveBeenCalled();
+        expect(localStorage.getItem('inventory-cache')).toBe(cache);
+        expect(showToast).toHaveBeenCalledWith(
+          'Key deletion disabled: could not verify lock and favorite protection.',
+          { duration: 5000, type: 'error' },
+        );
+      } finally {
+        showToast.mockRestore();
+        confirmSpy.mockRestore();
+      }
+    },
+  );
+
+  test.each(['schema', 'version'])(
+    'режим «Медленно» повторяет проверку %s после запроса команд',
+    async (change) => {
+      const initialCache = JSON.stringify([openKeys]);
+      const freshCache =
+        change === 'schema'
+          ? JSON.stringify([openKeys, { ...openKeys, g: 'r2', f: { locked: true } }])
+          : initialCache;
+      const button = await prepareSlowDeletion(initialCache);
+      jest.spyOn(window, 'confirm').mockReturnValue(true);
+      const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+      mockSlowDeletionRequests();
+      mockFetchFunction.mockImplementationOnce(() => {
+        localStorage.setItem('inventory-cache', freshCache);
+        if (change === 'version') setDetectedVersionForTest('99.0.0');
+        return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } })));
+      });
+
+      button.click();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(mockFetchFunction).toHaveBeenCalledTimes(1);
+      expect(mockFetchFunction).toHaveBeenCalledWith('/api/point?guid=point-1&status=1');
+      expect(localStorage.getItem('inventory-cache')).toBe(freshCache);
+      expect(document.querySelector('.svp-cleanup-slow-modal')).toBeNull();
+      const expectedMessage =
+        change === 'schema'
+          ? 'Key deletion disabled: could not verify lock and favorite protection.'
+          : 'Key deletion disabled: game version 99.0.0 is not supported.';
+      expect(showToast).toHaveBeenCalledWith(expectedMessage, { duration: 5000, type: 'error' });
+    },
+  );
+
+  test('ошибка DELETE в режиме "Медленно" показывается тостом ошибки', async () => {
+    const button = await prepareSlowDeletion(JSON.stringify([openKeys]));
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+    mockFetchFunction.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'DELETE'
+          ? new Response(null, { status: 500 })
+          : new Response(JSON.stringify({ data: { te: 1 } })),
+      ),
+    );
+
+    button.click();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('.svp-cleanup-slow-modal')).toBeNull();
+    expect(showToast).toHaveBeenCalledWith('Deletion error: HTTP 500', {
+      duration: 5000,
+      type: 'error',
+    });
+  });
+
+  test('исчезновение одной стопки и уменьшение другой во время запроса команд не срывают очистку оставшихся ключей', async () => {
+    const firstOpen = { g: 'r1', t: 3, l: 'point-1', a: 8, f: null };
+    const secondOpen = { g: 'r2', t: 3, l: 'point-2', a: 8, f: null };
+    const button = await prepareSlowDeletion(JSON.stringify([firstOpen, secondOpen]));
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const showToast = jest.spyOn(toast, 'showToast').mockImplementation();
+
+    const deletedBodies: string[] = [];
+    let pointCalls = 0;
+    mockFetchFunction.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        if (typeof init.body === 'string') deletedBodies.push(init.body);
+        return Promise.resolve(new Response(JSON.stringify({ count: { total: 99 } })));
+      }
+      pointCalls++;
+      if (pointCalls === 2) {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ ...secondOpen, a: 6 }]));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } })));
+    });
+
+    button.click();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+    expect(deletedBodies).toEqual([JSON.stringify({ selection: { r2: 1 }, tab: 3 })]);
+    expect(showToast).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'error' }),
+    );
   });
 
   test('mix-кэш (часть стопок без f): кнопка кликается, но runSlowDelete отбивается до confirm', async () => {
@@ -1090,6 +1279,53 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
       expect(inventoryElement.textContent).toBe('0');
       expect(localStorage.getItem('inventory-cache')).toBe('[]');
     } finally {
+      confirmSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test('исчезновение последнего ключа во время загрузки команд при валидном пустом кэше не показывает ложную ошибку защиты', async () => {
+    setSlowSettings();
+    setPlayerTeam(1);
+    setLockMigrationDone();
+    localStorage.setItem('auth', 'test-token');
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'r1', t: 3, l: 'point-1', a: 8, f: null }]),
+    );
+    makeBar();
+    await loadFavoritesForTest();
+
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    const fetchSpy = jest.spyOn(window, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/point')) {
+        localStorage.setItem('inventory-cache', '[]');
+        return Promise.resolve(new Response(JSON.stringify({ data: { te: 1 } }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const showToastSpy = jest.spyOn(toast, 'showToast').mockImplementation();
+    try {
+      installSlowRefsDelete();
+      const button = getButton();
+      if (!button) throw new Error('button missing');
+      button.click();
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+
+      const deleteCalls = fetchSpy.mock.calls.filter((args) => args[1]?.method === 'DELETE');
+      expect(deleteCalls).toHaveLength(0);
+      expect(showToastSpy).toHaveBeenCalledTimes(1);
+      expect(showToastSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/No keys to delete|Нет ключей для удаления/),
+        { duration: 5000 },
+      );
+    } finally {
+      showToastSpy.mockRestore();
       confirmSpy.mockRestore();
       fetchSpy.mockRestore();
     }

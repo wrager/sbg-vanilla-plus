@@ -1,34 +1,24 @@
-import { getDetectedVersion, SBG_COMPATIBLE_VERSIONS } from './gameVersion';
+import { getUnsupportedSbgVersion, SBG_COMPATIBLE_VERSIONS } from './gameVersion';
 import { t } from './l10n';
 
-/**
- * Проверяет, что детектированная версия игры входит в список поддерживаемых.
- * Если нет — показывает confirm: OK — запустить SBG Vanilla+ на свой риск,
- * Отмена — продолжить без скрипта (пропустить bootstrap).
- *
- * Выбор намеренно не запоминаем: при каждой загрузке пользователь снова
- * увидит вопрос, пока версия не попадёт в SBG_COMPATIBLE_VERSIONS. Иначе
- * «отмена» похоронила бы скрипт до очистки storage — а отказ чаще всего
- * про «не сегодня», а не «никогда».
- *
- * Если версия не определилась (null), считаем совместимой — safe default.
- * Предупреждение про ненадёжный детект уже пишет getDetectedVersion.
- */
 export function ensureSbgVersionSupported(): boolean {
-  const detected = getDetectedVersion();
-  if (detected === null) return true;
-  if (SBG_COMPATIBLE_VERSIONS.includes(detected)) return true;
+  const unsupported = getUnsupportedSbgVersion();
+  /*
+   * При таймауте детекта (null) не вызываем confirm, чтобы не замораживать загрузку
+   * на медленной мобильной сети; операции удаления остаются закрыты до ответа API.
+   * Отказ не сохраняем в storage, чтобы вопрос повторялся при следующем запуске.
+   */
+  if (unsupported === null) return true;
 
   const supported = SBG_COMPATIBLE_VERSIONS.join(', ');
-  // Единственный экран, который SVP показывает до запуска, локализуется так же,
-  // как остальной интерфейс: getGameLocale читает только localStorage и
-  // navigator, от версии игры не зависит и на этом этапе полностью работает.
   const message = t({
     en:
-      `SBG Vanilla+ has not been tested with game version ${detected} (supported: ${supported}).\n\n` +
+      `SBG Vanilla+ has not been tested with game version ${unsupported} (supported: ${supported}).\n` +
+      `Inventory auto-cleanup and key deletion will be disabled.\n\n` +
       `OK — run the script, Cancel — continue without it.`,
     ru:
-      `SBG Vanilla+ не тестировался на версии игры ${detected} (поддерживаются: ${supported}).\n\n` +
+      `SBG Vanilla+ не тестировался на версии игры ${unsupported} (поддерживаются: ${supported}).\n` +
+      `Автоочистка инвентаря и удаление ключей будут отключены.\n\n` +
       `ОК — включить скрипт, Отмена — продолжить без скрипта.`,
   });
 

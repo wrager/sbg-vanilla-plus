@@ -11,6 +11,12 @@ import {
   setLockMigrationDone,
   isLockMigrationDone,
 } from '../../core/favoritesStore';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
+import * as toastModule from '../../core/toast';
 
 async function resetIdb(): Promise<void> {
   resetFavoritesStoreForTests();
@@ -78,6 +84,7 @@ function openMigrationPanel(): HTMLElement {
 }
 
 beforeEach(async () => {
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
   document.body.innerHTML = '';
   await resetIdb();
   buildSettingsRow();
@@ -85,6 +92,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  resetDetectedVersionForTest();
   uninstallMigrationUi();
   document.body.innerHTML = '';
 });
@@ -377,6 +385,63 @@ describe('migrationUi: runFlow lock-migration-done при пустом toSend', 
     alertSpy.mockRestore();
   });
 
+  test.each([
+    { label: 'отсутствующий ключ inventory-cache', rawValue: null },
+    { label: 'невалидный JSON', rawValue: '{broken' },
+    { label: 'не-массив JSON', rawValue: JSON.stringify({ items: [] }) },
+  ])(
+    'блокирует перенос в заблокированное при ошибке чтения кэша ($label), сохраняя защиту старого избранного',
+    async ({ rawValue }) => {
+      await seedFavorites([
+        { guid: 'legacy-1', cooldown: null },
+        { guid: 'legacy-2', cooldown: null },
+      ]);
+      await loadFavorites();
+      if (rawValue === null) {
+        localStorage.removeItem('inventory-cache');
+      } else {
+        localStorage.setItem('inventory-cache', rawValue);
+      }
+      expect(isLockMigrationDone()).toBe(false);
+
+      const alertSpy = jest.spyOn(window, 'alert').mockImplementation();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      const fetchMock = jest.fn();
+      const originalFetch = window.fetch;
+      Object.defineProperty(window, 'fetch', {
+        value: fetchMock,
+        writable: true,
+        configurable: true,
+      });
+      const panel = openMigrationPanel();
+      const lockButton = panel.querySelector<HTMLButtonElement>(
+        '.svp-migration-action[data-flag="locked"]',
+      );
+      if (!lockButton) throw new Error('locked button missing');
+
+      try {
+        lockButton.click();
+
+        expect(isLockMigrationDone()).toBe(false);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(alertSpy).not.toHaveBeenCalled();
+        expect(lockButton.disabled).toBe(false);
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Favorites migration unavailable: could not verify lock and favorite protection.',
+          { type: 'error' },
+        );
+      } finally {
+        Object.defineProperty(window, 'fetch', {
+          value: originalFetch,
+          writable: true,
+          configurable: true,
+        });
+        showToastSpy.mockRestore();
+        alertSpy.mockRestore();
+      }
+    },
+  );
+
   test('alreadyApplied > 0, withoutKeys = 0: флаг ставится (старая ветка)', async () => {
     await seedFavorites([{ guid: 'p1', cooldown: null }]);
     await loadFavorites();
@@ -473,6 +538,81 @@ describe('migrationUi: e2e успешная миграция в locked выст�
   afterEach(() => {
     window.fetch = originalFetch;
   });
+
+  test.each([6, 'lock', { locked: true }])(
+    'нераспознанный формат защиты %p блокирует ручную миграцию тостом ошибки без запросов к серверу',
+    async (flag) => {
+      await seedFavorites([{ guid: 'p1', cooldown: null }]);
+      await loadFavorites();
+      setInventoryCache([
+        { g: 'unknown', t: 3, l: 'p1', a: 5, f: flag, ti: 'Alpha', c: [0, 0] },
+        { g: 'known', t: 3, l: 'p1', a: 5, f: 0, ti: 'Alpha', c: [0, 0] },
+      ]);
+      const alertSpy = jest.spyOn(window, 'alert').mockImplementation();
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      try {
+        const panel = openMigrationPanel();
+        const lockButton = panel.querySelector<HTMLButtonElement>(
+          '.svp-migration-action[data-flag="locked"]',
+        );
+        if (!lockButton) throw new Error('locked button missing');
+        lockButton.click();
+
+        for (let i = 0; i < 10; i++) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        }
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(isLockMigrationDone()).toBe(false);
+        expect(alertSpy).not.toHaveBeenCalled();
+        expect(showToastSpy).toHaveBeenCalledWith(
+          'Favorites migration unavailable: could not verify lock and favorite protection.',
+          { type: 'error' },
+        );
+      } finally {
+        showToastSpy.mockRestore();
+        alertSpy.mockRestore();
+      }
+    },
+  );
+
+  test.each([
+    {
+      version: null,
+      expectedMessage: 'Favorites migration unavailable: game version could not be determined.',
+    },
+    {
+      version: '99.0.0',
+      expectedMessage: 'Favorites migration unavailable: game version 99.0.0 is not supported.',
+    },
+  ])(
+    'неподтверждённая версия $version блокирует ручную миграцию тостом ошибки',
+    async ({ version, expectedMessage }) => {
+      setDetectedVersionForTest(version);
+      await seedFavorites([{ guid: 'p1', cooldown: null }]);
+      await loadFavorites();
+      setInventoryCache([{ g: 's1', t: 3, l: 'p1', a: 5, f: 0 }]);
+      const showToastSpy = jest.spyOn(toastModule, 'showToast').mockImplementation();
+      try {
+        const panel = openMigrationPanel();
+        const lockButton = panel.querySelector<HTMLButtonElement>(
+          '.svp-migration-action[data-flag="locked"]',
+        );
+        if (!lockButton) throw new Error('locked button missing');
+        lockButton.click();
+
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(isLockMigrationDone()).toBe(false);
+        expect(showToastSpy).toHaveBeenCalledWith(expectedMessage, { type: 'error' });
+      } finally {
+        showToastSpy.mockRestore();
+      }
+    },
+  );
 
   test('одна стопка, fetch -> {result:true} -> runFlow завершается success -> lock-migration-done выставлен', async () => {
     await seedFavorites([{ guid: 'p1', cooldown: null }]);

@@ -1,10 +1,16 @@
 import type { IDeletionEntry } from './cleanupCalculator';
 import {
   deleteInventoryItems,
+  InventoryDeletionBlockedError,
   isInternalInventoryCacheWrite,
   updateInventoryCache,
   updatePointRefCount,
 } from './inventoryApi';
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 
 const AUTH_TOKEN = 'test-token-123';
 
@@ -12,6 +18,7 @@ let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
+  setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
   localStorage.clear();
   localStorage.setItem('auth', AUTH_TOKEN);
   mockFetch = jest.fn();
@@ -20,6 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetDetectedVersionForTest();
   window.fetch = originalFetch;
 });
 
@@ -38,6 +46,254 @@ function mockFetchError(error: string): void {
 }
 
 describe('deleteInventoryItems', () => {
+  test.each([null, '99.0.0'])('не отправляет запросы для версии %p', async (version) => {
+    setDetectedVersionForTest(version);
+    const cache = JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 5, f: null }]);
+    localStorage.setItem('inventory-cache', cache);
+    mockFetchSuccess(90);
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toMatchObject({ reason: 'version' });
+    await expect(
+      deleteInventoryItems([{ guid: 'core', type: 1, level: 1, amount: 1 }]),
+    ).rejects.toBeInstanceOf(InventoryDeletionBlockedError);
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(localStorage.getItem('inventory-cache')).toBe(cache);
+  });
+
+  test.each([4, 'lock', { locked: true }])(
+    'блокирует удаление открытого ключа при незнакомой отметке %p',
+    async (flag) => {
+      const cache = JSON.stringify([
+        { g: 'key', t: 3, l: 'point-a', a: 5, f: null },
+        { g: 'changed', t: 3, l: 'point-a', a: 2, f: flag },
+      ]);
+      localStorage.setItem('inventory-cache', cache);
+      mockFetchSuccess(90);
+
+      await expect(
+        deleteInventoryItems([
+          { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+        ]),
+      ).rejects.toMatchObject({ reason: 'protection' });
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(localStorage.getItem('inventory-cache')).toBe(cache);
+    },
+  );
+
+  test.each(['protected', 'missing', 'open'])(
+    'блокирует неверную привязку GUID %s к точке',
+    async (guid) => {
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([
+          { g: 'protected', t: 3, l: 'point-a', a: 5, f: 1 },
+          { g: 'open', t: 3, l: 'point-b', a: 5, f: 0 },
+        ]),
+      );
+      mockFetchSuccess(90);
+
+      await expect(
+        deleteInventoryItems([{ guid, type: 3, level: null, amount: 5, pointGuid: 'point-c' }]),
+      ).rejects.toMatchObject({ reason: 'protection' });
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test('проверяет отметки повторно перед запросом ключей после успешного запроса ядер', async () => {
+    const reference = { g: 'key', t: 3, l: 'point-a', a: 5, f: null };
+    localStorage.setItem('inventory-cache', JSON.stringify([reference]));
+    mockFetchSuccess(90);
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem(
+          'inventory-cache',
+          JSON.stringify([reference, { ...reference, g: 'changed', f: 'lock' }]),
+        );
+        return Promise.resolve({ count: { total: 90 } });
+      },
+    });
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toMatchObject({ reason: 'protection' });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('пропускает запрос ключей без ошибки, если во время удаления ядер точка получила замочек', async () => {
+    const reference = { g: 'key', t: 3, l: 'point-a', a: 5, f: null };
+    localStorage.setItem('inventory-cache', JSON.stringify([reference]));
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ ...reference, f: 2 }]));
+        return Promise.resolve({ count: { total: 90 } });
+      },
+    });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 5, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted },
+    );
+
+    expect(result).toEqual({ total: 90 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { remainingAmount: 4, expectedDeleted: 1 },
+    { remainingAmount: 3, expectedDeleted: 0 },
+    { remainingAmount: 1, expectedDeleted: 0 },
+    { remainingAmount: 6, expectedDeleted: 2 },
+  ])(
+    'пересчитывает избыток ключей точки перед запросом ключей (осталось $remainingAmount при лимите 3 -> удалить $expectedDeleted)',
+    async ({ remainingAmount, expectedDeleted }) => {
+      localStorage.setItem(
+        'inventory-cache',
+        JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 5, f: null }]),
+      );
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => {
+            localStorage.setItem(
+              'inventory-cache',
+              JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: remainingAmount, f: null }]),
+            );
+            return Promise.resolve({ count: { total: 95 } });
+          },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve({ count: { total: 95 - expectedDeleted } }),
+        });
+      const onGroupDeleted = jest.fn();
+
+      const result = await deleteInventoryItems(
+        [
+          { guid: 'core', type: 1, level: 1, amount: 1 },
+          { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+        ],
+        { onGroupDeleted, referencePointLimit: 3 },
+      );
+
+      if (expectedDeleted === 0) {
+        expect(result).toEqual({ total: 95 });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+      } else {
+        expect(result).toEqual({ total: 95 - expectedDeleted });
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        const calls = mockFetch.mock.calls as [string, { body: string }][];
+        expect(JSON.parse(calls[1][1].body)).toEqual({
+          tab: 3,
+          selection: { key: expectedDeleted },
+        });
+        expect(onGroupDeleted).toHaveBeenNthCalledWith(
+          2,
+          [{ guid: 'key', type: 3, level: null, amount: expectedDeleted, pointGuid: 'point-a' }],
+          95 - expectedDeleted,
+        );
+      }
+    },
+  );
+
+  test('учитывает расход второй стопки той же точки при повторном расчёте избытка ключей', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([
+        { g: 'key-1', t: 3, l: 'point-a', a: 2, f: null },
+        { g: 'key-2', t: 3, l: 'point-a', a: 3, f: null },
+      ]),
+    );
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => {
+          localStorage.setItem(
+            'inventory-cache',
+            JSON.stringify([{ g: 'key-1', t: 3, l: 'point-a', a: 2, f: null }]),
+          );
+          return Promise.resolve({ count: { total: 95 } });
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({ count: { total: 93 } }),
+      });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key-1', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted, referencePointLimit: 3 },
+    );
+
+    expect(result).toEqual({ total: 95 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  test('пропускает запрос ключей без ошибки защиты, если последний ключ исчез из валидного кэша во время удаления ядер, но блокирует при повреждённом кэше', async () => {
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 2, f: null }]),
+    );
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', JSON.stringify([{ g: 'core', t: 1, l: 1, a: 3 }]));
+        return Promise.resolve({ count: { total: 95 } });
+      },
+    });
+    const onGroupDeleted = jest.fn();
+
+    const result = await deleteInventoryItems(
+      [
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ],
+      { onGroupDeleted, referencePointLimit: 0 },
+    );
+
+    expect(result).toEqual({ total: 95 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(onGroupDeleted).toHaveBeenCalledTimes(1);
+
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'key', t: 3, l: 'point-a', a: 2, f: null }]),
+    );
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () => {
+        localStorage.setItem('inventory-cache', '{broken');
+        return Promise.resolve({ count: { total: 94 } });
+      },
+    });
+
+    await expect(
+      deleteInventoryItems([
+        { guid: 'core', type: 1, level: 1, amount: 1 },
+        { guid: 'key', type: 3, level: null, amount: 2, pointGuid: 'point-a' },
+      ]),
+    ).rejects.toMatchObject({ reason: 'protection' });
+  });
+
   test('sends DELETE request with correct headers and body', async () => {
     mockFetchSuccess(95);
 
@@ -217,9 +473,7 @@ describe('deleteInventoryItems', () => {
       JSON.stringify([{ g: 'r-other', t: 3, l: 'p-other', a: 1, f: 0 }]),
     );
     const deletions: IDeletionEntry[] = [{ guid: 'r1', type: 3, level: null, amount: 5 }];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'без pointGuid не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -230,9 +484,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Удаление ключей запрещено: нативная семантика lock/favorite недоступна',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -264,9 +516,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 1, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'нативная семантика lock/favorite недоступна',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -280,9 +530,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -297,9 +545,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r1', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -319,9 +565,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r2', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -338,9 +582,7 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [
       { guid: 'r2', type: 3, level: null, amount: 5, pointGuid: 'p1' },
     ];
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow(
-      'Ключ от заблокированной или избранной точки p1 не может быть удалён',
-    );
+    await expect(deleteInventoryItems(deletions)).rejects.toMatchObject({ reason: 'protection' });
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -540,6 +782,24 @@ describe('deleteInventoryItems', () => {
 });
 
 describe('updateInventoryCache', () => {
+  test('не меняет неизвестные типы, даже когда GUID совпадает с удалённым ядром', () => {
+    const unknownItems = [5, 6, 7, 99].map((t) => ({
+      g: 'same-guid',
+      t,
+      l: 1,
+      a: 1,
+      extra: { example: true },
+    }));
+    localStorage.setItem(
+      'inventory-cache',
+      JSON.stringify([{ g: 'same-guid', t: 1, l: 1, a: 1 }, ...unknownItems]),
+    );
+
+    updateInventoryCache([{ guid: 'same-guid', type: 1, level: 1, amount: 1 }]);
+
+    expect(localStorage.getItem('inventory-cache')).toBe(JSON.stringify(unknownItems));
+  });
+
   function setCache(items: { g: string; t: number; l: number | string; a: number }[]): void {
     localStorage.setItem('inventory-cache', JSON.stringify(items));
   }

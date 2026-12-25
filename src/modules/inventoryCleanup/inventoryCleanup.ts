@@ -1,12 +1,23 @@
 import type { IFeatureModule } from '../../core/moduleRegistry';
-import { INVENTORY_CACHE_KEY } from '../../core/inventoryCache';
+import {
+  INVENTORY_CACHE_KEY,
+  isReferenceProtectionBlocked,
+  readInventoryCache,
+} from '../../core/inventoryCache';
+import {
+  getAutoCleanupVersionBlockedMessage,
+  getKeyDeletionProtectionBlockedMessage,
+  InventoryDeletionBlockedError,
+} from '../../core/inventoryDeletion';
+import {
+  getUnsupportedSbgVersion,
+  isSbgVersionVerified,
+  onSbgVersionChange,
+} from '../../core/gameVersion';
 import { isReferenceMassDeleteBlockedByLegacyMigration } from '../../core/refsDeletionMigrationGate';
-// favoritesStore импортируется только для определения migrationPending — сам
-// legacy список SVP/CUI участвует только в favoritesMigration. inventoryCleanup
-// здесь использует список только как сигнал «миграция ещё не сделана».
-import { parseInventoryCache } from './inventoryParser';
 import type { IDeletionEntry } from './cleanupCalculator';
 import { shouldRunCleanup, calculateDeletions, formatDeletionSummary } from './cleanupCalculator';
+import type { ICleanupLimits } from './cleanupSettings';
 import { loadCleanupSettings } from './cleanupSettings';
 import { initCleanupSettingsUi, destroyCleanupSettingsUi } from './cleanupSettingsUi';
 import { installNativeGarbageGuard, uninstallNativeGarbageGuard } from './nativeGarbageGuard';
@@ -30,6 +41,11 @@ const DISCOVER_PENDING_TIMEOUT_MS = 1000;
 const DEBUG_INV_KEY = 'svp_debug_inv';
 
 let cleanupInProgress = false;
+let unknownVersionToastShown = false;
+let unsupportedVersionToastShown = false;
+let protectionBlockToastShown = false;
+let nativeGarbageGuardInstalled = false;
+let unsubscribeVersionChange: (() => void) | null = null;
 let activeCleanupMaxRemainingByGuid: Map<string, number> | null = null;
 let discoverPending = false;
 let discoverToken = 0;
@@ -70,6 +86,31 @@ async function runCleanup(): Promise<void> {
   }
 }
 
+function showAutoCleanupVersionBlockedOnce(): void {
+  if (getUnsupportedSbgVersion() !== null) {
+    if (unsupportedVersionToastShown) return;
+    unsupportedVersionToastShown = true;
+  } else {
+    if (unknownVersionToastShown) return;
+    unknownVersionToastShown = true;
+  }
+  showToast(getAutoCleanupVersionBlockedMessage(), { type: 'error' });
+}
+
+function showKeyProtectionBlockedOnce(): void {
+  if (protectionBlockToastShown) return;
+  protectionBlockToastShown = true;
+  showToast(getKeyDeletionProtectionBlockedMessage(), { type: 'error' });
+}
+
+function hasConfiguredAutoCleanupLimits(limits: ICleanupLimits): boolean {
+  return (
+    Object.values(limits.cores).some((limit) => limit !== -1) ||
+    Object.values(limits.catalysers).some((limit) => limit !== -1) ||
+    (limits.referencesMode === 'fast' && limits.referencesFastLimit !== -1)
+  );
+}
+
 async function runCleanupImpl(): Promise<void> {
   const settings = loadCleanupSettings();
 
@@ -85,8 +126,15 @@ async function runCleanupImpl(): Promise<void> {
     return;
   }
 
-  const items = parseInventoryCache();
+  const items = readInventoryCache();
   if (items.length === 0) return;
+
+  if (!isSbgVersionVerified()) {
+    if (hasConfiguredAutoCleanupLimits(settings.limits)) {
+      showAutoCleanupVersionBlockedOnce();
+    }
+    return;
+  }
 
   // Удержание ключей: ключи заблокированных и избранных точек (lock 0b10 или
   // favorite 0b01 поля item.f) удерживаются calculateDeletions/inventoryApi-guard'ами
@@ -111,14 +159,20 @@ async function runCleanupImpl(): Promise<void> {
   // - модуль активен, snapshot готов, legacy пустой - блок снимаем, нечего
   //   удерживать.
   const blockReferences = isReferenceMassDeleteBlockedByLegacyMigration();
-  const limitsForRun = blockReferences
-    ? { ...settings.limits, referencesMode: 'off' as const }
+  const limitsForRun: ICleanupLimits = blockReferences
+    ? { ...settings.limits, referencesMode: 'off' }
     : settings.limits;
+  if (
+    limitsForRun.referencesMode === 'fast' &&
+    limitsForRun.referencesFastLimit !== -1 &&
+    isReferenceProtectionBlocked(items)
+  ) {
+    showKeyProtectionBlockedOnce();
+  }
   const deletions = calculateDeletions(items, limitsForRun);
   if (deletions.length === 0) return;
 
   const totalAmount = deletions.reduce((sum, entry) => sum + entry.amount, 0);
-  const summary = formatDeletionSummary(deletions);
   console.log(
     `[SVP inventoryCleanup] Удалить ${totalAmount} предметов` +
       ` (инвентарь: ${currentCount}/${inventoryLimit})`,
@@ -129,15 +183,18 @@ async function runCleanupImpl(): Promise<void> {
   const confirmedDeletions: IDeletionEntry[] = [];
   activeCleanupMaxRemainingByGuid = appliedMaxRemainingByGuid;
 
+  const referencePointLimit =
+    limitsForRun.referencesMode === 'fast' && limitsForRun.referencesFastLimit >= 0
+      ? limitsForRun.referencesFastLimit
+      : undefined;
+
   try {
-    // Финальный guard: deleteInventoryItems перечитает свежий inventory-cache
-    // и проверит, что все удаляемые ключи всё ещё не относятся к заблокированным
-    // или избранным точкам (lock 0b10 или favorite 0b01 поля f).
     /*
      * Обновляем кэш и UI по мере удаления каждой группы: при сбое следующего
      * DELETE уже удалённые предметы не останутся в локальном кэше.
      */
     await deleteInventoryItems(deletions, {
+      referencePointLimit,
       onGroupDeleted: (deletedGroup, total) => {
         confirmedDeletions.push(...deletedGroup);
         if (total >= 0) {
@@ -155,8 +212,23 @@ async function runCleanupImpl(): Promise<void> {
         }
       },
     });
-    showToast(`Очистка (${totalAmount}): ${summary}`);
+    if (confirmedDeletions.length > 0) {
+      const confirmedAmount = confirmedDeletions.reduce((sum, entry) => sum + entry.amount, 0);
+      showToast(`Очистка (${confirmedAmount}): ${formatDeletionSummary(confirmedDeletions)}`);
+    }
   } catch (error) {
+    if (error instanceof InventoryDeletionBlockedError) {
+      if (confirmedDeletions.length > 0) {
+        const confirmedAmount = confirmedDeletions.reduce((sum, entry) => sum + entry.amount, 0);
+        showToast(`Очистка (${confirmedAmount}): ${formatDeletionSummary(confirmedDeletions)}`);
+      }
+      if (error.reason === 'protection') {
+        showKeyProtectionBlockedOnce();
+      } else {
+        showAutoCleanupVersionBlockedOnce();
+      }
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
     console.error('[SVP inventoryCleanup] Ошибка удаления:', message);
     if (confirmedDeletions.length > 0) {
@@ -305,6 +377,12 @@ function installDiscoverFetchHook(): void {
 
 /** Сбрасывает перехватчик window.fetch между тестами. */
 export function uninstallDiscoverFetchHookForTest(): void {
+  unknownVersionToastShown = false;
+  unsupportedVersionToastShown = false;
+  protectionBlockToastShown = false;
+  unsubscribeVersionChange?.();
+  unsubscribeVersionChange = null;
+  nativeGarbageGuardInstalled = false;
   if (!discoverFetchInstalled) return;
   if (originalFetchBeforePatch) window.fetch = originalFetchBeforePatch;
   originalFetchBeforePatch = null;
@@ -381,6 +459,21 @@ function uninstallSetItemInterceptor(): void {
   }
 }
 
+function syncNativeGarbageGuard(): void {
+  if (!discoverHookEnabled) return;
+  if (isSbgVersionVerified()) {
+    if (!nativeGarbageGuardInstalled) {
+      nativeGarbageGuardInstalled = true;
+      installNativeGarbageGuard();
+    }
+    return;
+  }
+  if (nativeGarbageGuardInstalled) {
+    nativeGarbageGuardInstalled = false;
+    uninstallNativeGarbageGuard();
+  }
+}
+
 export const inventoryCleanup: IFeatureModule = {
   id: MODULE_ID,
   name: {
@@ -403,13 +496,23 @@ export const inventoryCleanup: IFeatureModule = {
     installSetItemInterceptor();
     initCleanupSettingsUi();
     installSlowRefsDelete();
-    installNativeGarbageGuard();
+    unsubscribeVersionChange?.();
+    unsubscribeVersionChange = onSbgVersionChange(() => {
+      if (isSbgVersionVerified()) {
+        unknownVersionToastShown = false;
+      }
+      syncNativeGarbageGuard();
+    });
+    syncNativeGarbageGuard();
   },
 
   disable() {
     discoverHookEnabled = false;
     discoverToken++;
     cancelDiscoverPending();
+    unsubscribeVersionChange?.();
+    unsubscribeVersionChange = null;
+    nativeGarbageGuardInstalled = false;
     uninstallSetItemInterceptor();
     destroyCleanupSettingsUi();
     uninstallSlowRefsDelete();

@@ -1,6 +1,7 @@
 import {
   compareVersions,
   getDetectedVersion,
+  getUnsupportedSbgVersion,
   SBG_COMPATIBLE_VERSIONS,
   initGameVersionDetection,
   installGameVersionCapture,
@@ -8,11 +9,15 @@ import {
   isModuleNativeInCurrentGame,
   isSbgAtLeast,
   isSbgGreaterThan,
+  isSbgVersionVerified,
+  onSbgVersionChange,
   resetDetectedVersionForTest,
   setDetectedVersionForTest,
 } from './gameVersion';
 
 const originalFetch: typeof window.fetch | undefined = window.fetch;
+const [SUPPORTED_VERSION] = SBG_COMPATIBLE_VERSIONS;
+const UNSUPPORTED_VERSION = '999.0.0';
 
 function installFetchStub(stub: jest.Mock): void {
   Object.defineProperty(window, 'fetch', { value: stub, writable: true, configurable: true });
@@ -118,6 +123,136 @@ describe('installGameVersionCapture', () => {
     expect(stub).toHaveBeenCalledWith('/api/self', { method: 'POST' });
     expect(response.status).toBe(201);
   });
+
+  test('нормализует пробелы и игнорирует пустые значения заголовка версии', async () => {
+    const stub = jest
+      .fn()
+      .mockImplementationOnce(fetchStubReturning('   '))
+      .mockImplementationOnce(fetchStubReturning('-beta'))
+      .mockImplementationOnce(fetchStubReturning(`  ${SUPPORTED_VERSION}-beta  `));
+    installFetchStub(stub);
+    installGameVersionCapture();
+    setDetectedVersionForTest(null);
+
+    await window.fetch('/api/self');
+    await Promise.resolve();
+    expect(getDetectedVersion()).toBeNull();
+    expect(getUnsupportedSbgVersion()).toBeNull();
+
+    await window.fetch('/api/self');
+    await Promise.resolve();
+    expect(getDetectedVersion()).toBeNull();
+    expect(getUnsupportedSbgVersion()).toBeNull();
+
+    await window.fetch('/api/self');
+    await Promise.resolve();
+    expect(getDetectedVersion()).toBe(SUPPORTED_VERSION);
+    expect(isSbgVersionVerified()).toBe(true);
+  });
+
+  test.each([
+    '/script.js',
+    'https://external.example/api/self',
+    new URL('https://external.example/api/self'),
+  ])('игнорирует заголовок из %p при проверке разрешения удаления', async (url) => {
+    setDetectedVersionForTest(null);
+    installFetchStub(fetchStubReturning(SUPPORTED_VERSION));
+    installGameVersionCapture();
+
+    await window.fetch(url);
+
+    expect(isSbgVersionVerified()).toBe(false);
+  });
+
+  test('перенаправление с /api/* на другой origin не подтверждает версию игры', async () => {
+    const response = new Response(null, {
+      headers: { 'x-sbg-version': SUPPORTED_VERSION },
+    });
+    Object.defineProperty(response, 'url', { value: 'https://external.example/api/self' });
+    setDetectedVersionForTest(null);
+    installFetchStub(jest.fn().mockResolvedValue(response));
+    installGameVersionCapture();
+
+    await window.fetch('/api/self');
+
+    expect(isSbgVersionVerified()).toBe(false);
+  });
+
+  test('новая неподдерживаемая версия блокирует удаление до перезагрузки и уведомляет подписчиков', async () => {
+    const stub = jest
+      .fn()
+      .mockImplementationOnce(fetchStubReturning(SUPPORTED_VERSION))
+      .mockImplementationOnce(fetchStubReturning(UNSUPPORTED_VERSION))
+      .mockImplementationOnce(fetchStubReturning(UNSUPPORTED_VERSION))
+      .mockImplementationOnce(fetchStubReturning(SUPPORTED_VERSION));
+    installFetchStub(stub);
+    installGameVersionCapture();
+    const listener = jest.fn();
+    const unsubscribe = onSbgVersionChange(listener);
+
+    await window.fetch(new URL('/api/self', location.href));
+
+    expect(isSbgVersionVerified()).toBe(true);
+    expect(getUnsupportedSbgVersion()).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    await window.fetch('/script.js');
+    expect(isSbgVersionVerified()).toBe(true);
+    expect(getUnsupportedSbgVersion()).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    await window.fetch('/api/discover');
+    expect(isSbgVersionVerified()).toBe(false);
+    expect(getDetectedVersion()).toBe(SUPPORTED_VERSION);
+    expect(getUnsupportedSbgVersion()).toBe(UNSUPPORTED_VERSION);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    await window.fetch('/api/inventory');
+    expect(isSbgVersionVerified()).toBe(false);
+    expect(getUnsupportedSbgVersion()).toBe(UNSUPPORTED_VERSION);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  test('поздний ответ с поддерживаемой версией не отменяет уже определённую неподдерживаемую', async () => {
+    const stub = jest
+      .fn()
+      .mockImplementationOnce(fetchStubReturning(UNSUPPORTED_VERSION))
+      .mockImplementationOnce(fetchStubReturning(SUPPORTED_VERSION));
+    installFetchStub(stub);
+    installGameVersionCapture();
+
+    await window.fetch('/api/self');
+    expect(isSbgVersionVerified()).toBe(false);
+    expect(getUnsupportedSbgVersion()).toBe(UNSUPPORTED_VERSION);
+    await window.fetch('/api/inventory');
+    expect(isSbgVersionVerified()).toBe(false);
+    expect(getUnsupportedSbgVersion()).toBe(UNSUPPORTED_VERSION);
+  });
+
+  test('ошибка чтения заголовка не ломает fetch и перехват следующих ответов', async () => {
+    const damagedResponse = new Response(null);
+    const error = new Error('broken headers');
+    jest.spyOn(damagedResponse.headers, 'get').mockImplementation(() => {
+      throw error;
+    });
+    const errorLog = jest.spyOn(console, 'error').mockImplementation();
+    const stub = fetchStubReturning(SUPPORTED_VERSION)
+      .mockResolvedValueOnce(damagedResponse)
+      .mockResolvedValueOnce(damagedResponse);
+    installFetchStub(stub);
+    installGameVersionCapture();
+    setDetectedVersionForTest(null);
+
+    await expect(window.fetch('/api/self')).resolves.toBe(damagedResponse);
+    await expect(window.fetch('/api/self')).resolves.toBe(damagedResponse);
+    expect(isSbgVersionVerified()).toBe(false);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('[SVP gameVersion]'), error);
+
+    await window.fetch('/api/self');
+    expect(isSbgVersionVerified()).toBe(true);
+  });
 });
 
 describe('initGameVersionDetection', () => {
@@ -163,6 +298,44 @@ describe('initGameVersionDetection', () => {
     await initGameVersionDetection();
     expect(getDetectedVersion()).toBeNull();
   });
+
+  test('getUnsupportedSbgVersion возвращает только обнаруженную неподдерживаемую версию', () => {
+    expect(getUnsupportedSbgVersion()).toBeNull();
+    setDetectedVersionForTest(null);
+    expect(getUnsupportedSbgVersion()).toBeNull();
+    setDetectedVersionForTest(SUPPORTED_VERSION);
+    expect(getUnsupportedSbgVersion()).toBeNull();
+    setDetectedVersionForTest(UNSUPPORTED_VERSION);
+    expect(getUnsupportedSbgVersion()).toBe(UNSUPPORTED_VERSION);
+  });
+
+  test('ответ игры после таймаута в пять секунд разрешает удаление на поддерживаемой версии', async () => {
+    jest.useFakeTimers();
+    const slowFetch = jest.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(new Response(null, { headers: { 'x-sbg-version': SUPPORTED_VERSION } }));
+          }, 5001);
+        }),
+    );
+    installFetchStub(slowFetch);
+    installGameVersionCapture();
+
+    const request = window.fetch('/api/self');
+    const detection = initGameVersionDetection();
+    jest.advanceTimersByTime(5000);
+    await detection;
+
+    expect(getDetectedVersion()).toBeNull();
+    expect(isSbgVersionVerified()).toBe(false);
+
+    jest.advanceTimersByTime(1);
+    await request;
+
+    expect(getDetectedVersion()).toBe(SUPPORTED_VERSION);
+    expect(isSbgVersionVerified()).toBe(true);
+  });
 });
 
 describe('getDetectedVersion без init', () => {
@@ -179,8 +352,6 @@ describe('getDetectedVersion без init', () => {
 });
 
 describe('SBG_COMPATIBLE_VERSIONS', () => {
-  // Список попадает в описание userscript и в текст confirm как есть, поэтому
-  // первой читается версия, под которую скрипт делается сейчас.
   test('версии перечислены от новой к старой', () => {
     const sorted = [...SBG_COMPATIBLE_VERSIONS].sort((a, b) => compareVersions(b, a));
     expect([...SBG_COMPATIBLE_VERSIONS]).toEqual(sorted);

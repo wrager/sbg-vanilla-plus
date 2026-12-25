@@ -43,6 +43,11 @@ jest.mock('../inventoryCleanup/slowRefsDelete', () => ({
   uninstallSlowRefsDelete: jest.fn(),
 }));
 
+import {
+  resetDetectedVersionForTest,
+  SBG_COMPATIBLE_VERSIONS,
+  setDetectedVersionForTest,
+} from '../../core/gameVersion';
 import { resetRefsHighlightSyncForTest } from '../../core/refsHighlightSync';
 import { installSbgFlavor } from '../../core/sbgFlavor';
 import { defaultCleanupSettings, saveCleanupSettings } from '../inventoryCleanup/cleanupSettings';
@@ -232,6 +237,7 @@ describe('refsLayerSync integration with inventoryCleanup and xpPopups', () => {
 
   beforeEach(() => {
     jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'] });
+    setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
     origFetch = window.fetch;
     localStorage.clear();
     localStorage.setItem('auth', 'test-token');
@@ -250,6 +256,7 @@ describe('refsLayerSync integration with inventoryCleanup and xpPopups', () => {
     uninstallCleanupFetchHookForTest();
     uninstallXpFetchHookForTest();
     resetRefsHighlightSyncForTest();
+    resetDetectedVersionForTest();
     activeMap = null;
     if (origFetch) window.fetch = origFetch;
     localStorage.clear();

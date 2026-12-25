@@ -1,8 +1,10 @@
 import {
   buildLockedPointGuids,
+  isProtectionFlagSupportAvailable,
   readInventoryCache,
   readInventoryReferences,
 } from '../../core/inventoryCache';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import type { IInventoryReference } from '../../core/inventoryTypes';
 import { isInventoryReference, MARK_FLAG_BITS, type MarkFlag } from '../../core/inventoryTypes';
 import {
@@ -105,10 +107,11 @@ export interface IMigrationCandidates {
  * Когда флаг уже выставлен (или legacy-список пуст) - no-op.
  */
 export function inferAndPersistLockMigrationDone(): void {
-  if (isLockMigrationDone()) return;
+  if (isLockMigrationDone() || !isSbgVersionVerified()) return;
   const legacyGuids = getFavoritedGuids();
   if (legacyGuids.size === 0) return;
   const cache = readInventoryCache();
+  if (!isProtectionFlagSupportAvailable(cache)) return;
   const lockedGuids = buildLockedPointGuids(cache);
   let hasMigrationEvidence = false;
   for (const guid of legacyGuids) {

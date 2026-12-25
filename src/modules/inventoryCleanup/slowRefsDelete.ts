@@ -4,12 +4,21 @@ import {
 } from '../../core/refsDeletionMigrationGate';
 import { t } from '../../core/l10n';
 import { ITEM_TYPE_REFERENCE } from '../../core/gameConstants';
+import { isSbgVersionVerified } from '../../core/gameVersion';
 import {
   buildProtectedPointGuids,
   isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
   readInventoryCache,
-  readInventoryReferences,
+  readValidatedInventoryCache,
 } from '../../core/inventoryCache';
+import {
+  getKeyDeletionBlockedMessage,
+  getKeyDeletionProtectionBlockedMessage,
+  getKeyDeletionVersionBlockedMessage,
+  InventoryDeletionBlockedError,
+} from '../../core/inventoryDeletion';
+import { isInventoryReference } from '../../core/inventoryTypes';
 import { getPlayerTeam } from '../../core/playerTeam';
 import { syncRefsCountForPoints } from '../../core/refsHighlightSync';
 import { showToast as showCoreToast } from '../../core/toast';
@@ -218,8 +227,16 @@ function showSlowErrorToast(message: string): void {
   showCoreToast(message, { duration: SLOW_TOAST_DURATION, type: 'error' });
 }
 
+function showKeyDeletionUnavailable(): void {
+  showSlowErrorToast(getKeyDeletionProtectionBlockedMessage());
+}
+
 async function runSlowDelete(): Promise<void> {
   if (slowDeleteInFlight) return;
+  if (!isSbgVersionVerified()) {
+    showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
+    return;
+  }
   slowDeleteInFlight = true;
   setSlowDeleteRunBusy(true);
   try {
@@ -265,28 +282,14 @@ async function runSlowDelete(): Promise<void> {
       return;
     }
 
-    // Защитный слой: нативные lock/favorite-флаги в `inventory-cache` (0.6.1+).
-    // Lock (бит 1) - явный замочек, favorite (бит 0) - звёздочка; оба означают
-    // «не трогать ключи этой точки». Legacy SVP/CUI-список в логике защиты не
-    // участвует - он только источник миграции. Если у пользователя есть непустой
-    // legacy список и миграция не сделана - кнопка slow cleanup скрыта (см.
-    // shouldShowButton).
-    //
-    // `isProtectionFlagSupportAvailable` симметрично с финальным guard в
-    // inventoryApi.deleteInventoryItems и проверкой в cleanupCalculator.
     const cache = readInventoryCache();
-    const protectedPointGuids = buildProtectedPointGuids(cache);
     if (!isProtectionFlagSupportAvailable(cache)) {
-      showSlowErrorToast(
-        t({
-          en: 'Native lock/favorite protection unavailable: server returned no f-flags. Cleanup blocked.',
-          ru: 'Нативная защита (замочек или звёздочка) недоступна: сервер не отдал поле f. Очистка заблокирована.',
-        }),
-      );
+      showKeyDeletionUnavailable();
       return;
     }
-    const invRefs = readInventoryReferences();
-    const deletableRefs: IRefByGuid[] = invRefs
+    const protectedPointGuids = buildProtectedPointGuids(cache);
+    const deletableRefs: IRefByGuid[] = cache
+      .filter(isInventoryReference)
       .filter((ref) => ref.a > 0 && !protectedPointGuids.has(ref.l))
       .map((ref) => ({ itemGuid: ref.g, pointGuid: ref.l, amount: ref.a }));
 
@@ -326,10 +329,33 @@ async function runSlowDelete(): Promise<void> {
       return;
     }
 
+    if (!isSbgVersionVerified()) {
+      progress.close();
+      showSlowErrorToast(getKeyDeletionVersionBlockedMessage());
+      return;
+    }
+    const freshCache = readValidatedInventoryCache();
+    if (freshCache === null || isReferenceProtectionBlocked(freshCache)) {
+      progress.close();
+      showKeyDeletionUnavailable();
+      return;
+    }
+
     progress.setStatus(t({ en: 'Calculating deletions…', ru: 'Расчёт удаления…' }));
 
+    /*
+     * Пересобираем стопки из свежего кэша только по опрошенным точкам: пока шли
+     * запросы /api/point, часть стопок могла исчезнуть или уменьшиться, а новые
+     * неопрошенные точки нельзя классифицировать как несоюзные по отсутствию в teams.
+     */
+    const queriedPointGuids = new Set(uniquePointGuids);
+    const freshQueriedRefs: IRefByGuid[] = freshCache
+      .filter(isInventoryReference)
+      .filter((ref) => ref.a > 0 && queriedPointGuids.has(ref.l))
+      .map((ref) => ({ itemGuid: ref.g, pointGuid: ref.l, amount: ref.a }));
+
     const deletions = calculateSlowDeletions(
-      deletableRefs,
+      freshQueriedRefs,
       teams,
       playerTeam,
       referencesAlliedLimit,
@@ -347,15 +373,9 @@ async function runSlowDelete(): Promise<void> {
       return;
     }
 
-    // Race-protection: между первым чтением кэша (строка 273) и этим моментом
-    // прошёл async fetchTeamsForGuids - иногда минуты при больших списках. За
-    // это время пользователь мог пометить какие-то точки нативным замочком
-    // или звёздочкой. Финальный guard в deleteInventoryItems re-fetch'ит и
-    // выбрасывает throw на ВСЁМ батче при любой ставшей-protected точке -
-    // пользователь теряет возможность удалить и ключи без замочка/звёздочки. Делаем
-    // partial filter здесь, симметрично с refsOnMap.handleDeleteClick: в
-    // deletions оставляем только точки без замочка и звёздочки на момент DELETE.
-    const freshCache = readInventoryCache();
+    // Пока загружались команды, пользователь мог поставить замочек или звёздочку.
+    // Отдельная фильтрация сохраняет удаление остальных ключей: в API любая
+    // защищённая точка заблокировала бы весь запрос.
     const freshProtectedPointGuids = buildProtectedPointGuids(freshCache);
     const finalDeletions = deletions.filter((entry) => {
       if (entry.pointGuid === undefined) return true;
@@ -425,11 +445,15 @@ async function runSlowDelete(): Promise<void> {
       }
     } catch (error) {
       progress.close();
+      if (error instanceof InventoryDeletionBlockedError) {
+        showSlowErrorToast(getKeyDeletionBlockedMessage(error.reason));
+        return;
+      }
       const message =
         error instanceof Error
           ? error.message
           : t({ en: 'Unknown error', ru: 'Неизвестная ошибка' });
-      showSlowToast(t({ en: 'Deletion error: ', ru: 'Ошибка удаления: ' }) + message);
+      showSlowErrorToast(t({ en: 'Deletion error: ', ru: 'Ошибка удаления: ' }) + message);
     }
   } finally {
     slowDeleteInFlight = false;
