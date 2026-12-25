@@ -575,3 +575,107 @@ describe('синтетические снимки форматов inventory-cac
     },
   );
 });
+
+describe('обезличенный снимок реального inventory-cache', () => {
+  test('распознаёт реальную структуру кэша SBG 0.7.3 без ложной блокировки и сохраняет все записи', () => {
+    const live073Snapshot = [
+      { g: 'id-1-len16', t: 4, l: 3, a: 49 },
+      { g: 'id-2-len16', t: 1, l: 6, a: 4 },
+      { g: 'id-3-len16', t: 6, l: 6, a: 1 },
+      { g: 'id-4-len16', t: 2, l: 6, a: 1 },
+      { g: 'id-5-len16', t: 1, l: 7, a: 24 },
+      { g: 'id-6-len16', t: 2, l: 7, a: 7 },
+      {
+        g: 'id-7-len16',
+        t: 3,
+        l: 'pt-1-len16',
+        ti: 'Point 1',
+        c: [37.6183, 55.7568],
+        a: 2,
+        f: null,
+      },
+      {
+        g: 'id-8-len16',
+        t: 3,
+        l: 'pt-2-len16',
+        ti: 'Point 2',
+        c: [37.6193, 55.7578],
+        a: 1,
+        f: null,
+      },
+      {
+        g: 'id-9-len16',
+        t: 3,
+        l: 'pt-3-len16',
+        ti: 'Point 3',
+        c: [37.6203, 55.7588],
+        a: 3,
+        f: 1,
+      },
+      {
+        g: 'id-10-len16',
+        t: 3,
+        l: 'pt-4-len16',
+        ti: 'Point 4',
+        c: [37.6213, 55.7598],
+        a: 1,
+        f: 1,
+      },
+      {
+        g: 'id-11-len16',
+        t: 3,
+        l: 'pt-5-len16',
+        ti: 'Point 5',
+        c: [37.6223, 55.7608],
+        a: 1,
+        f: 3,
+      },
+      {
+        g: 'id-12-len16',
+        t: 3,
+        l: 'pt-6-len16',
+        ti: 'Point 6',
+        c: [37.6233, 55.7618],
+        a: 1,
+        f: 3,
+      },
+    ];
+
+    const cache = JSON.stringify(live073Snapshot);
+    localStorage.setItem(INVENTORY_CACHE_KEY, cache);
+    const rawItems = readValidatedInventoryCache();
+
+    expect(rawItems).toEqual(live073Snapshot);
+    expect(isReferenceProtectionBlocked(live073Snapshot)).toBe(false);
+    expect(isProtectionFlagSupportAvailable(live073Snapshot)).toBe(true);
+    expect([...buildProtectedPointGuids(live073Snapshot)]).toEqual([
+      'pt-3-len16',
+      'pt-4-len16',
+      'pt-5-len16',
+      'pt-6-len16',
+    ]);
+    expect([...buildFavoritedPointGuids(live073Snapshot)]).toEqual([
+      'pt-3-len16',
+      'pt-4-len16',
+      'pt-5-len16',
+      'pt-6-len16',
+    ]);
+    expect([...buildLockedPointGuids(live073Snapshot)]).toEqual(['pt-5-len16', 'pt-6-len16']);
+    expect(
+      readFullInventoryReferences()
+        .filter((item) => areReferenceStacksDeletable(live073Snapshot, [item.g]))
+        .map((item) => item.g),
+    ).toEqual(['id-7-len16', 'id-8-len16']);
+    expect(
+      areReferenceStacksDeletable(
+        live073Snapshot,
+        ['id-7-len16', 'id-8-len16'],
+        new Map([
+          ['id-7-len16', 'pt-1-len16'],
+          ['id-8-len16', 'pt-2-len16'],
+        ]),
+      ),
+    ).toBe(true);
+    expect(localStorage.getItem(INVENTORY_CACHE_KEY)).toBe(cache);
+  });
+});
