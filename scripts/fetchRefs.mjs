@@ -1,6 +1,6 @@
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, posix, resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -50,6 +50,14 @@ const VARIABLES_CSS_STUB = [
 ].join('\n');
 
 const SAFE_VERSION_PATTERN = /^\d+(?:\.\d+)+$/;
+const SNAPSHOT_CONTENT_ENTRIES = [
+  'index.html',
+  'script.js',
+  'style.css',
+  'i18n',
+  'vendors',
+  'manifest.json',
+];
 
 function toSlash(windowsPath) {
   return windowsPath.replace(/\\/g, '/');
@@ -68,9 +76,17 @@ async function sha256File(filePath) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function readTextIfExists(filePath) {
   try {
-    if (!existsSync(filePath)) return null;
+    if (!isRegularFile(filePath)) return null;
     return readFileSync(filePath, 'utf8');
   } catch {
     return null;
@@ -86,6 +102,17 @@ function readJsonIfExists(filePath) {
   } catch {
     return null;
   }
+}
+
+function compareSemver(left, right) {
+  const leftParts = left.split('.').map((part) => Number.parseInt(part, 10));
+  const rightParts = right.split('.').map((part) => Number.parseInt(part, 10));
+  const length = Math.max(leftParts.length, rightParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const diff = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
 async function fetchUrlWith(fetchImpl, url) {
@@ -130,12 +157,13 @@ function beautify(filePath, logger = console) {
 async function downloadAndExtractZip(fetchImpl, tempDir, zipUrl, destinationDir, subdir, files) {
   // Expand-Archive обходит ошибку tar на Windows из-за двоеточия в букве диска.
   await mkdir(tempDir, { recursive: true });
-  const zipPath = join(tempDir, `archive-${Date.now()}.zip`);
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const zipPath = join(tempDir, `archive-${token}.zip`);
 
   await downloadFileWith(fetchImpl, zipUrl, zipPath);
   await mkdir(destinationDir, { recursive: true });
 
-  const extractDir = join(tempDir, `extract-${Date.now()}`);
+  const extractDir = join(tempDir, `extract-${token}`);
   await mkdir(extractDir, { recursive: true });
   execSync(
     `powershell -NoProfile -Command "Expand-Archive -Path '${zipPath}' -DestinationPath '${extractDir}' -Force"`,
@@ -167,16 +195,16 @@ async function downloadAndExtractZip(fetchImpl, tempDir, zipUrl, destinationDir,
   await rm(extractDir, { recursive: true, force: true });
 }
 
-async function copyRecursive(source, destination) {
+async function copyRecursive(source, destination, copyFileImpl = copyFile) {
   await mkdir(destination, { recursive: true });
   const entries = await readdir(source, { withFileTypes: true });
   for (const entry of entries) {
     const sourcePath = join(source, entry.name);
     const destinationPath = join(destination, entry.name);
     if (entry.isDirectory()) {
-      await copyRecursive(sourcePath, destinationPath);
+      await copyRecursive(sourcePath, destinationPath, copyFileImpl);
     } else {
-      await copyFile(sourcePath, destinationPath);
+      await copyFileImpl(sourcePath, destinationPath);
     }
   }
 }
@@ -216,25 +244,21 @@ export function extractI18nRevision(html) {
 }
 
 /**
- * Извлекает фактические адреса OpenLayers, Toastify и i18next из HTML страницы игры,
- * чтобы обновление версии пакета на странице не подменялось старым захардкоженным URL.
+ * Извлекает фактические адреса OpenLayers, Toastify и i18next из HTML страницы игры.
+ * Если тег библиотеки отсутствует или переименован, возвращает null вместо старого URL.
  */
-export function extractVendorUrls(
-  html,
-  gamePageUrl = DEFAULT_URLS.gamePage,
-  fallbackUrls = DEFAULT_URLS,
-) {
+export function extractVendorUrls(html, gamePageUrl = DEFAULT_URLS.gamePage) {
   const resolved = {
-    olBundle: fallbackUrls.olBundle,
-    toastifyBundle: fallbackUrls.toastifyBundle,
-    toastifyStyles: fallbackUrls.toastifyStyles,
-    i18nextBundle: fallbackUrls.i18nextBundle,
+    olBundle: null,
+    toastifyBundle: null,
+    toastifyStyles: null,
+    i18nextBundle: null,
   };
   const sources = {
-    olBundle: 'fallback',
-    toastifyBundle: 'fallback',
-    toastifyStyles: 'fallback',
-    i18nextBundle: 'fallback',
+    olBundle: 'missing',
+    toastifyBundle: 'missing',
+    toastifyStyles: 'missing',
+    i18nextBundle: 'missing',
   };
 
   for (const match of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*['"]([^'"]+)['"][^>]*>/gi)) {
@@ -252,7 +276,7 @@ export function extractVendorUrls(
         sources.i18nextBundle = 'html';
       }
     } catch {
-      // Некорректный атрибут src пропускаем, сохраняя fallback-адрес.
+      // Некорректный атрибут src оставляет библиотеку неподтвержденной ('missing').
     }
   }
 
@@ -265,11 +289,48 @@ export function extractVendorUrls(
         sources.toastifyStyles = 'html';
       }
     } catch {
-      // Некорректный атрибут href пропускаем, сохраняя fallback-адрес.
+      // Некорректный атрибут href оставляет таблицу стилей неподтвержденной ('missing').
     }
   }
 
   return { urls: resolved, sources };
+}
+
+/**
+ * Проверяет полноту каталога снимка игры (поддерживая старые снимки без manifest.json).
+ */
+export function isCompleteGameSnapshotDir(snapshotDir, expectedVersion = null) {
+  try {
+    const html = readTextIfExists(join(snapshotDir, 'index.html'));
+    if (html === null) return false;
+    const detectedVersion = extractGameVersion(html);
+    if (!detectedVersion || !SAFE_VERSION_PATTERN.test(detectedVersion)) return false;
+    if (expectedVersion !== null && detectedVersion !== expectedVersion) return false;
+    if (!isRegularFile(join(snapshotDir, 'script.js'))) return false;
+    if (!isRegularFile(join(snapshotDir, 'style.css'))) return false;
+
+    const i18nDir = join(snapshotDir, 'i18n');
+    if (!existsSync(i18nDir)) return false;
+    const i18nFiles = readdirSync(i18nDir, { withFileTypes: true }).filter(
+      (entry) => entry.isFile() && entry.name.endsWith('.json'),
+    );
+    if (i18nFiles.length === 0) return false;
+
+    const manifestPath = join(snapshotDir, 'manifest.json');
+    if (existsSync(manifestPath)) {
+      const parsedManifest = readJsonIfExists(manifestPath);
+      if (!parsedManifest || parsedManifest.version !== detectedVersion) return false;
+      if (parsedManifest.assets && typeof parsedManifest.assets === 'object') {
+        for (const relativeAsset of Object.keys(parsedManifest.assets)) {
+          if (!isRegularFile(join(snapshotDir, relativeAsset))) return false;
+        }
+      }
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function findPrimaryWorktreeRefsDir(rootDir) {
@@ -290,40 +351,15 @@ function findPrimaryWorktreeRefsDir(rootDir) {
   }
 }
 
-async function importSnapshotsFromPrimaryWorktree(primaryRefsDir, targetRefsDir, logger) {
-  if (!primaryRefsDir || resolve(primaryRefsDir) === resolve(targetRefsDir)) return [];
-  const imported = [];
-  try {
-    if (!existsSync(primaryRefsDir)) return imported;
-    const entries = readdirSync(primaryRefsDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith('game_')) continue;
-      const targetSnapshotDir = join(targetRefsDir, entry.name);
-      if (existsSync(targetSnapshotDir)) continue;
-      await copyRecursive(join(primaryRefsDir, entry.name), targetSnapshotDir);
-      imported.push(entry.name);
-      logger.log(`  OK: Imported ${entry.name}/ from primary worktree`);
-    }
-  } catch {
-    // В изолированной песочнице основной worktree может быть недоступен на чтение.
-  }
-  return imported;
-}
-
-async function copyVendorsIntoGameDir(refsDir, gameDir) {
+async function copyVendorsIntoSnapshotDir(vendorBaseDir, snapshotDir, copyFileImpl = copyFile) {
   for (const vendorDirName of ['ol', 'toastify', 'i18next']) {
-    const vendorSource = join(refsDir, vendorDirName);
-    const vendorTarget = join(gameDir, 'vendors', vendorDirName);
+    const vendorSource = join(vendorBaseDir, vendorDirName);
+    const vendorTarget = join(snapshotDir, 'vendors', vendorDirName);
     if (existsSync(vendorSource)) {
       await rm(vendorTarget, { recursive: true, force: true });
-      await copyRecursive(vendorSource, vendorTarget);
+      await copyRecursive(vendorSource, vendorTarget, copyFileImpl);
     }
   }
-}
-
-function extractLoadingScreenVersionFromDom(domText) {
-  const match = domText.match(/loading-screen__version[^>]*>\s*Stock\/(\d+(?:\.\d+)+)/);
-  return match ? match[1] : null;
 }
 
 function normalizeStubComparisonText(text) {
@@ -331,12 +367,246 @@ function normalizeStubComparisonText(text) {
   return normalizeLineEndings(text).replaceAll(String.fromCharCode(0x2192), '->').trim();
 }
 
+function isStubText(rawText, stubContent) {
+  return normalizeStubComparisonText(rawText) === normalizeStubComparisonText(stubContent);
+}
+
+async function rescueManualDumpsFromLegacyDir(legacyGameDir, targetGameRoot) {
+  const candidates = [
+    { relativePath: join('dom', 'body.html'), stub: BODY_HTML_STUB },
+    { relativePath: join('css', 'variables.css'), stub: VARIABLES_CSS_STUB },
+  ];
+  for (const { relativePath, stub } of candidates) {
+    const sourceFile = join(legacyGameDir, relativePath);
+    const sourceText = readTextIfExists(sourceFile);
+    if (sourceText === null || isStubText(sourceText, stub)) continue;
+
+    const targetFile = join(targetGameRoot, relativePath);
+    const targetText = readTextIfExists(targetFile);
+    if (targetText === null || isStubText(targetText, stub)) {
+      await mkdir(dirname(targetFile), { recursive: true });
+      await writeFile(targetFile, sourceText, 'utf8');
+    }
+  }
+}
+
+async function copySnapshotEntries(
+  sourceDir,
+  destinationDir,
+  fallbackVendorRoot = null,
+  copyFileImpl = copyFile,
+) {
+  await mkdir(destinationDir, { recursive: true });
+  for (const entryName of SNAPSHOT_CONTENT_ENTRIES) {
+    const sourcePath = join(sourceDir, entryName);
+    if (!existsSync(sourcePath)) continue;
+    const destinationPath = join(destinationDir, entryName);
+    if (statSync(sourcePath).isDirectory()) {
+      await copyRecursive(sourcePath, destinationPath, copyFileImpl);
+    } else {
+      await copyFileImpl(sourcePath, destinationPath);
+    }
+  }
+  if (fallbackVendorRoot && !existsSync(join(destinationDir, 'vendors'))) {
+    await copyVendorsIntoSnapshotDir(fallbackVendorRoot, destinationDir, copyFileImpl);
+  }
+}
+
+async function stageAndInstallSnapshot({
+  sourceDir,
+  version,
+  targetRefsDir,
+  tempDir,
+  fallbackVendorRoot = null,
+  copyFileImpl = copyFile,
+}) {
+  if (!SAFE_VERSION_PATTERN.test(version)) return false;
+  if (!isCompleteGameSnapshotDir(sourceDir, version)) return false;
+
+  const targetSnapshotDir = join(targetRefsDir, 'game', version);
+  if (isCompleteGameSnapshotDir(targetSnapshotDir, version)) return false;
+
+  const stageDir = join(
+    tempDir,
+    'snapshot-import',
+    `${version}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    await copySnapshotEntries(sourceDir, stageDir, fallbackVendorRoot, copyFileImpl);
+    if (!isCompleteGameSnapshotDir(stageDir, version)) {
+      await rm(stageDir, { recursive: true, force: true });
+      return false;
+    }
+    await rm(targetSnapshotDir, { recursive: true, force: true });
+    await copyRecursive(stageDir, targetSnapshotDir, copyFileImpl);
+    await rm(stageDir, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    await rm(stageDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function migrateLegacyLocalLayouts(refsDir, tempDir, logger) {
+  const gameRoot = join(refsDir, 'game');
+
+  // 1. Старый плоский снимок прямо в refs/game/ (до перехода на refs/game/<version>/).
+  const flatHtml = readTextIfExists(join(gameRoot, 'index.html'));
+  const flatVersion = flatHtml ? extractGameVersion(flatHtml) : null;
+  if (flatVersion && isCompleteGameSnapshotDir(gameRoot, flatVersion)) {
+    try {
+      const migrated = await stageAndInstallSnapshot({
+        sourceDir: gameRoot,
+        version: flatVersion,
+        targetRefsDir: refsDir,
+        tempDir,
+        fallbackVendorRoot: refsDir,
+      });
+      if (migrated) {
+        logger.log(`  OK: Migrated legacy game/ snapshot to game/${flatVersion}/`);
+      }
+    } catch {
+      // При сбое миграции плоские файлы не удаляем, чтобы не потерять исходник.
+      return;
+    }
+  }
+
+  for (const entryName of SNAPSHOT_CONTENT_ENTRIES) {
+    const flatEntry = join(gameRoot, entryName);
+    if (existsSync(flatEntry)) {
+      await rm(flatEntry, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Прежние локальные папки refs/game_<version>/.
+  if (!existsSync(refsDir)) return;
+  for (const entry of readdirSync(refsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('game_')) continue;
+    const version = entry.name.slice('game_'.length);
+    if (!SAFE_VERSION_PATTERN.test(version)) continue;
+    const legacyDir = join(refsDir, entry.name);
+    try {
+      await rescueManualDumpsFromLegacyDir(legacyDir, gameRoot);
+      await stageAndInstallSnapshot({
+        sourceDir: legacyDir,
+        version,
+        targetRefsDir: refsDir,
+        tempDir,
+      });
+      if (isCompleteGameSnapshotDir(join(gameRoot, version), version)) {
+        await rm(legacyDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Ошибка на одной локальной папке не должна прерывать миграцию остальных.
+    }
+  }
+}
+
+function collectSnapshotCandidates(sourceRefsDir) {
+  const candidates = [];
+  if (!existsSync(sourceRefsDir)) return candidates;
+
+  const gameRoot = join(sourceRefsDir, 'game');
+  if (existsSync(gameRoot)) {
+    for (const entry of readdirSync(gameRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && SAFE_VERSION_PATTERN.test(entry.name)) {
+        candidates.push({
+          version: entry.name,
+          sourceDir: join(gameRoot, entry.name),
+          fallbackVendorRoot: null,
+        });
+      }
+    }
+
+    const flatHtml = readTextIfExists(join(gameRoot, 'index.html'));
+    const flatVersion = flatHtml ? extractGameVersion(flatHtml) : null;
+    if (flatVersion && SAFE_VERSION_PATTERN.test(flatVersion)) {
+      candidates.push({
+        version: flatVersion,
+        sourceDir: gameRoot,
+        fallbackVendorRoot: sourceRefsDir,
+      });
+    }
+  }
+
+  for (const entry of readdirSync(sourceRefsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('game_')) continue;
+    const version = entry.name.slice('game_'.length);
+    if (!SAFE_VERSION_PATTERN.test(version)) continue;
+    candidates.push({
+      version,
+      sourceDir: join(sourceRefsDir, entry.name),
+      fallbackVendorRoot: null,
+    });
+  }
+
+  return candidates;
+}
+
+async function importSnapshotsFromPrimaryWorktree(
+  primaryRefsDir,
+  targetRefsDir,
+  tempDir,
+  logger,
+  copyFileImpl = copyFile,
+) {
+  if (!primaryRefsDir || resolve(primaryRefsDir) === resolve(targetRefsDir)) return [];
+  const imported = [];
+  let candidates = [];
+  try {
+    candidates = collectSnapshotCandidates(primaryRefsDir);
+  } catch {
+    // В изолированной песочнице основной worktree может быть недоступен на чтение.
+    return imported;
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const installed = await stageAndInstallSnapshot({
+        sourceDir: candidate.sourceDir,
+        version: candidate.version,
+        targetRefsDir,
+        tempDir,
+        fallbackVendorRoot: candidate.fallbackVendorRoot,
+        copyFileImpl,
+      });
+      if (installed) {
+        imported.push(candidate.version);
+        logger.log(`  OK: Imported game/${candidate.version}/ from primary worktree`);
+      }
+    } catch {
+      // Сбой чтения одного архива не должен оставлять неполную папку или срывать остальные.
+    }
+  }
+
+  return imported;
+}
+
+function listCompleteGameVersions(refsDir) {
+  const gameRoot = join(refsDir, 'game');
+  if (!existsSync(gameRoot)) return [];
+  return readdirSync(gameRoot, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        SAFE_VERSION_PATTERN.test(entry.name) &&
+        isCompleteGameSnapshotDir(join(gameRoot, entry.name), entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort(compareSemver);
+}
+
+function extractLoadingScreenVersionFromDom(domText) {
+  const match = domText.match(/loading-screen__version[^>]*>\s*Stock\/(\d+(?:\.\d+)+)/);
+  return match ? match[1] : null;
+}
+
 function evaluateManualDump({
   relativePath,
   filePath,
   stubContent,
-  previousManifest,
-  previousVersion,
+  baselineManifest,
+  baselineVersion,
   currentVersion,
 }) {
   const rawContent = readTextIfExists(filePath);
@@ -345,25 +615,23 @@ function evaluateManualDump({
   }
   const normalized = normalizeLineEndings(rawContent);
   const sha256 = sha256Text(normalized);
-  const isStub =
-    normalizeStubComparisonText(normalized) === normalizeStubComparisonText(stubContent);
-  if (isStub) {
+  if (isStubText(normalized, stubContent)) {
     return { isStub: true, sha256, capturedForVersion: null, stale: false };
   }
 
   const explicitVersion =
     relativePath === 'dom/body.html' ? extractLoadingScreenVersionFromDom(normalized) : null;
-  const previousDump = previousManifest?.manualDumps?.[relativePath];
+  const previousDump = baselineManifest?.manualDumps?.[relativePath];
 
   let capturedForVersion = explicitVersion;
   if (!capturedForVersion) {
     if (previousDump && previousDump.sha256 === sha256) {
-      capturedForVersion = previousDump.capturedForVersion ?? previousVersion ?? null;
-    } else if (previousVersion && currentVersion && previousVersion !== currentVersion) {
-      // Ручной файл лежал в refs/game/ еще до скачивания новой версии игры.
-      capturedForVersion = previousVersion;
+      capturedForVersion = previousDump.capturedForVersion ?? baselineVersion ?? null;
+    } else if (baselineVersion && currentVersion && baselineVersion !== currentVersion) {
+      // Ручной дамп без предыдущего манифеста лежал в refs/game/ еще до скачивания новой версии.
+      capturedForVersion = baselineVersion;
     } else {
-      capturedForVersion = currentVersion ?? previousVersion ?? null;
+      capturedForVersion = currentVersion ?? baselineVersion ?? null;
     }
   }
 
@@ -374,22 +642,15 @@ function evaluateManualDump({
 async function buildAssetHashes(baseDir, urlByRelativePath) {
   const entries = {};
   for (const [relativePath, sourceUrl] of Object.entries(urlByRelativePath)) {
+    if (!sourceUrl) continue;
     const fullPath = join(baseDir, relativePath);
-    if (!existsSync(fullPath)) continue;
+    if (!isRegularFile(fullPath)) continue;
     entries[relativePath] = {
       url: sourceUrl,
       sha256: await sha256File(fullPath),
     };
   }
   return entries;
-}
-
-function listGameSnapshotNames(refsDir) {
-  if (!existsSync(refsDir)) return [];
-  return readdirSync(refsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('game_'))
-    .map((entry) => entry.name)
-    .sort();
 }
 
 function generateScoutReadme() {
@@ -400,11 +661,11 @@ Android-приложение, которое оборачивает [sbg-game.ru
 - Репозиторий: https://github.com/wrager/sbg-scout
 - Релизы: https://github.com/wrager/sbg-scout/releases
 
-Эта папка — **только справочник**. Источники/релизы Scout сюда автоматически не выкачиваются: Scout — нативное Android-приложение (Kotlin/Java), взаимодействие юзерскрипта с ним исчерпывается UA-детектом и поведением WebView, а не чтением его исходников.
+Эта папка - **только справочник**. Источники/релизы Scout сюда автоматически не выкачиваются: Scout - нативное Android-приложение (Kotlin/Java), взаимодействие юзерскрипта с ним исчерпывается UA-детектом и поведением WebView, а не чтением его исходников.
 
 ## Детект
 
-Scout добавляет в \`navigator.userAgent\` суффикс \`SbgScout/<version>\`. Канонический детект — функция \`isSbgScout()\` из \`src/core/host.ts\`. Напрямую матчить \`navigator.userAgent\` в модулях запрещено — всегда через \`host.ts\`.
+Scout добавляет в \`navigator.userAgent\` суффикс \`SbgScout/<version>\`. Канонический детект - функция \`isSbgScout()\` из \`src/core/host.ts\`. Напрямую матчить \`navigator.userAgent\` в модулях запрещено - всегда через \`host.ts\`.
 
 \`\`\`ts
 import { isSbgScout } from '../../core/host';
@@ -416,10 +677,10 @@ if (isSbgScout()) {
 
 ## Особенности окружения
 
-- **WebView, а не браузер.** Нет полноценной адресной строки, часть UX (bookmarks, share) перенесена в нативные меню Scout. Tampermonkey/Violentmonkey не используются — менеджер скриптов встроен в сам Scout.
+- **WebView, а не браузер.** Нет полноценной адресной строки, часть UX (bookmarks, share) перенесена в нативные меню Scout. Tampermonkey/Violentmonkey не используются - менеджер скриптов встроен в сам Scout.
 - **Нативное управление экраном.** Scout сам определяет, когда экран должен оставаться включённым (геолокационная игра), поэтому Wake Lock API изнутри WebView в лучшем случае дублирует поведение хоста, а в худшем конфликтует с ним. См. ниже «Несовместимые модули».
-- **Собственная строка в игровом меню настроек.** Игра рендерит внутри \`.settings-content\` отдельный \`.settings-section__item\` с текстом «SBG Scout», ведущий в нативный экран Scout. Vanilla+ использует эту строку как якорь для вставки своего пункта настроек (см. [src/core/settings/ui.ts](../../src/core/settings/ui.ts)): в Scout пункт SVP встаёт после неё, а в обычном браузере — в начале списка.
-- **Установка/обновление юзерскриптов.** Scout сам скачивает релизы \`sbg-vanilla-plus.user.js\` с GitHub и ставит их в WebView — шаг «поставить Tampermonkey» для пользователя Scout отсутствует, и в README инструкция по установке в Scout отличается от инструкции для обычного браузера.
+- **Собственная строка в игровом меню настроек.** Игра рендерит внутри \`.settings-content\` отдельный \`.settings-section__item\` с текстом «SBG Scout», ведущий в нативный экран Scout. Vanilla+ использует эту строку как якорь для вставки своего пункта настроек (см. [src/core/settings/ui.ts](../../src/core/settings/ui.ts)): в Scout пункт SVP встаёт после неё, а в обычном браузере - в начале списка.
+- **Установка/обновление юзерскриптов.** Scout сам скачивает релизы \`sbg-vanilla-plus.user.js\` с GitHub и ставит их в WebView - шаг «поставить Tampermonkey» для пользователя Scout отсутствует, и в README инструкция по установке в Scout отличается от инструкции для обычного браузера.
 
 ## Модули, несовместимые со Scout
 
@@ -429,11 +690,11 @@ if (isSbgScout()) {
 | -------------- | ------------------------------------------------------------------------------------------------------------- |
 | \`keepScreenOn\` | Scout нативно управляет экраном. Wake Lock API из WebView дублирует/конфликтует с хостом, модуль там вреден. |
 
-Если появляется новый несовместимый модуль — добавлять id в \`DISALLOWED_IN_SCOUT\` в \`host.ts\` и строку в таблицу выше.
+Если появляется новый несовместимый модуль - добавлять id в \`DISALLOWED_IN_SCOUT\` в \`host.ts\` и строку в таблицу выше.
 `;
 }
 
-function generateReadme(manifestEntries, snapshots, currentVersion) {
+function generateReadme(manifestEntries, versions, activeVersion) {
   const timestamp = new Date().toISOString();
   const rows = manifestEntries
     .map((entry) => {
@@ -442,16 +703,16 @@ function generateReadme(manifestEntries, snapshots, currentVersion) {
     })
     .join('\n');
   const snapshotLines =
-    snapshots.length > 0
-      ? snapshots.map((name) => `- \`${name}/\``).join('\n')
-      : '- No archived snapshots yet';
+    versions.length > 0
+      ? versions.map((version) => `- \`game/${version}/\``).join('\n')
+      : '- No complete game snapshots yet';
 
   return `# Reference Scripts
 
 Auto-generated by \`npm run refs:fetch\`. Do not edit manually.
 
 Last fetched: ${timestamp}
-Current game version: ${currentVersion ?? 'unknown'}
+Current game version: ${activeVersion ?? 'unknown'}
 
 ## Contents
 
@@ -461,14 +722,14 @@ ${rows}
 
 ## Versioned game snapshots
 
-Each complete fetch saves \`game_<version>/\` automatically (with \`manifest.json\` and \`vendors/\` matching \`game/\`) and preserves previous versions across updates:
+Each complete fetch saves \`game/<version>/\` automatically (with \`manifest.json\` and \`vendors/\`) and preserves previous versions across updates:
 
 ${snapshotLines}
 
 ## Automatic content
 
-Everything except \`game/dom/\`, \`game/css/\`, \`screenshots/\` and \`scout/\` is downloaded or archived automatically.
-Re-run \`npm run refs:fetch\` to update (previous \`game_<version>/\` snapshots and manual content are preserved).
+Managed directories (\`eui/\`, \`cui/\`, \`releases/\`, \`ol/\`, \`toastify/\`, \`i18next/\`, \`game/<version>/\`) are updated only after a successful download.
+Re-run \`npm run refs:fetch\` to update; previous \`game/<version>/\` snapshots, manual files and extra directories in \`refs/\` are preserved.
 
 ## Manual content
 
@@ -487,6 +748,7 @@ export async function fetchRefs(options = {}) {
   const tempDir = join(refsDir, '.tmp');
   const urls = { ...DEFAULT_URLS, ...options.urls };
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const copyFileImpl = options.copyFileImpl ?? copyFile;
   const logger = options.logger ?? console;
   const prettifyFile =
     options.prettifyFile ?? ((filePath, parser) => prettify(filePath, parser, logger));
@@ -508,6 +770,11 @@ export async function fetchRefs(options = {}) {
     logger.log(`  OK: ${name}`);
   }
 
+  function warn(message) {
+    warnings.push(message);
+    logger.warn(`  Warning: ${message}`);
+  }
+
   function fail(name, source, error) {
     manifest.push({ name, location: '', source, status: 'error', error });
     logger.error(`  FAIL: ${name} - ${error}`);
@@ -515,78 +782,21 @@ export async function fetchRefs(options = {}) {
 
   logger.log('Fetching references...\n');
 
-  await importSnapshotsFromPrimaryWorktree(primaryRefsDir, refsDir, logger);
+  // Сбрасываем временные файлы прерванного запуска до любых операций со снимками.
+  await rm(tempDir, { recursive: true, force: true });
+  await mkdir(refsDir, { recursive: true });
 
-  const previousIndexHtml = readTextIfExists(join(refsDir, 'game', 'index.html'));
-  const previousManifest = readJsonIfExists(join(refsDir, 'game', 'manifest.json'));
-  const previousVersion =
-    (previousIndexHtml ? extractGameVersion(previousIndexHtml) : null) ??
-    previousManifest?.version ??
-    null;
+  await migrateLegacyLocalLayouts(refsDir, tempDir, logger);
+  await importSnapshotsFromPrimaryWorktree(primaryRefsDir, refsDir, tempDir, logger, copyFileImpl);
 
-  // Сервер игры отдает только текущий релиз, поэтому прошлую версию нельзя восстановить после очистки refs/game/.
-  if (
-    previousVersion &&
-    SAFE_VERSION_PATTERN.test(previousVersion) &&
-    previousIndexHtml !== null &&
-    !existsSync(join(refsDir, `game_${previousVersion}`))
-  ) {
-    const archivedDir = join(refsDir, `game_${previousVersion}`);
-    await copyRecursive(join(refsDir, 'game'), archivedDir);
-    if (!existsSync(join(archivedDir, 'vendors'))) {
-      await copyVendorsIntoGameDir(refsDir, archivedDir);
-    }
-    logger.log(`  OK: Archived previous game snapshot (game_${previousVersion}/)`);
-  }
-
-  const preservedDirs = [
-    { key: 'game-dom', path: join(refsDir, 'game', 'dom') },
-    { key: 'game-css', path: join(refsDir, 'game', 'css') },
-    { key: 'screenshots', path: join(refsDir, 'screenshots') },
-    { key: 'scout', path: join(refsDir, 'scout') },
-    ...listGameSnapshotNames(refsDir).map((snapshotName) => ({
-      key: `snapshot-${snapshotName}`,
-      path: join(refsDir, snapshotName),
-    })),
-  ];
-
-  const preservedBackups = [];
-  for (const entry of preservedDirs) {
-    if (existsSync(entry.path)) {
-      const backupPath = join(tempDir, 'preserved', entry.key);
-      await mkdir(dirname(backupPath), { recursive: true });
-      await copyRecursive(entry.path, backupPath);
-      preservedBackups.push({ original: entry.path, temp: backupPath });
-    }
-  }
-
-  if (existsSync(refsDir)) {
-    for (const entry of readdirSync(refsDir)) {
-      if (entry === '.tmp') continue;
-      await rm(join(refsDir, entry), { recursive: true, force: true });
-    }
-  }
-
-  const baseDirs = [
-    join(refsDir, 'eui'),
-    join(refsDir, 'cui'),
-    join(refsDir, 'ol'),
-    join(refsDir, 'toastify'),
-    join(refsDir, 'i18next'),
+  const manualDirs = [
     join(refsDir, 'game', 'dom'),
     join(refsDir, 'game', 'css'),
-    join(refsDir, 'game', 'i18n'),
-    join(refsDir, 'releases'),
     join(refsDir, 'screenshots'),
     join(refsDir, 'scout'),
   ];
-  for (const directory of baseDirs) {
+  for (const directory of manualDirs) {
     await mkdir(directory, { recursive: true });
-  }
-
-  for (const { original, temp } of preservedBackups) {
-    await rm(original, { recursive: true, force: true });
-    await copyRecursive(temp, original);
   }
 
   const stubs = [
@@ -600,24 +810,35 @@ export async function fetchRefs(options = {}) {
     }
   }
 
-  /*
-   * Сначала получаем HTML страницы игры, чтобы динамически извлечь из него
-   * актуальную версию и реальные URL внешних пакетов (ol, toastify, i18next).
-   */
+  const existingVersionsBeforeFetch = listCompleteGameVersions(refsDir);
+  const baselineVersion =
+    existingVersionsBeforeFetch.length > 0
+      ? existingVersionsBeforeFetch[existingVersionsBeforeFetch.length - 1]
+      : null;
+  const baselineManifest = baselineVersion
+    ? readJsonIfExists(join(refsDir, 'game', baselineVersion, 'manifest.json'))
+    : null;
+
+  const stageRoot = join(tempDir, 'stage');
+  const stageGameDir = join(stageRoot, 'game');
+  const stageVendorsDir = join(stageRoot, 'vendors');
+  const stageExternalDir = join(stageRoot, 'external');
+  await mkdir(join(stageGameDir, 'i18n'), { recursive: true });
+
   let gameHtml = null;
   let currentVersion = null;
   let vendorInfo = {
     urls: {
-      olBundle: urls.olBundle,
-      toastifyBundle: urls.toastifyBundle,
-      toastifyStyles: urls.toastifyStyles,
-      i18nextBundle: urls.i18nextBundle,
+      olBundle: null,
+      toastifyBundle: null,
+      toastifyStyles: null,
+      i18nextBundle: null,
     },
     sources: {
-      olBundle: 'fallback',
-      toastifyBundle: 'fallback',
-      toastifyStyles: 'fallback',
-      i18nextBundle: 'fallback',
+      olBundle: 'missing',
+      toastifyBundle: 'missing',
+      toastifyStyles: 'missing',
+      i18nextBundle: 'missing',
     },
   };
 
@@ -625,49 +846,70 @@ export async function fetchRefs(options = {}) {
     const response = await fetchUrlWith(fetchImpl, urls.gamePage);
     gameHtml = await response.text();
     currentVersion = extractGameVersion(gameHtml);
-    vendorInfo = extractVendorUrls(gameHtml, urls.gamePage, urls);
-    const htmlDest = join(refsDir, 'game', 'index.html');
+    vendorInfo = extractVendorUrls(gameHtml, urls.gamePage);
+    const htmlDest = join(stageGameDir, 'index.html');
     await writeFile(htmlDest, gameHtml, 'utf8');
     prettifyFile(htmlDest, 'html');
-    ok('Game HTML', 'game/index.html', urls.gamePage);
   } catch (error) {
     fail('Game HTML', urls.gamePage, error.message);
   }
 
   const gameAssetUrls = {};
-  if (gameHtml !== null) {
+  if (gameHtml !== null && currentVersion !== null && SAFE_VERSION_PATTERN.test(currentVersion)) {
     gameAssetUrls['index.html'] = urls.gamePage;
+    ok('Game HTML', `game/${currentVersion}/index.html`, urls.gamePage);
+  } else if (gameHtml !== null) {
+    fail('Game version', urls.gamePage, 'Could not extract a valid game version from HTML');
   }
-  let gameAndVendorsComplete = gameHtml !== null && currentVersion !== null;
+
+  let gameAndVendorsComplete =
+    gameHtml !== null && currentVersion !== null && SAFE_VERSION_PATTERN.test(currentVersion);
 
   async function fetchEuiSources() {
-    await extractZip(urls.euiZipball, join(refsDir, 'eui'), 'src', null);
+    const stagedEui = join(stageExternalDir, 'eui');
+    await extractZip(urls.euiZipball, stagedEui, 'src', null);
+    const targetEui = join(refsDir, 'eui');
+    await rm(targetEui, { recursive: true, force: true });
+    await copyRecursive(stagedEui, targetEui);
     ok('EUI sources', 'eui/src/', urls.euiZipball);
   }
 
   async function fetchCuiSources() {
+    const stagedFile = join(stageExternalDir, 'cui', 'index.js');
+    await downloadFileWith(fetchImpl, urls.cuiSource, stagedFile);
+    prettifyFile(stagedFile, 'babel');
     const destination = join(refsDir, 'cui', 'index.js');
-    await downloadFileWith(fetchImpl, urls.cuiSource, destination);
-    prettifyFile(destination, 'babel');
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(stagedFile, destination);
     ok('CUI source', 'cui/index.js', urls.cuiSource);
   }
 
   async function fetchEuiRelease() {
+    const stagedFile = join(stageExternalDir, 'releases', 'eui.user.js');
+    await downloadFileWith(fetchImpl, urls.euiRelease, stagedFile);
+    beautifyFile(stagedFile);
     const destination = join(refsDir, 'releases', 'eui.user.js');
-    await downloadFileWith(fetchImpl, urls.euiRelease, destination);
-    beautifyFile(destination);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(stagedFile, destination);
     ok('EUI release', 'releases/eui.user.js', urls.euiRelease);
   }
 
   async function fetchCuiRelease() {
+    const stagedFile = join(stageExternalDir, 'releases', 'cui.user.js');
+    await downloadFileWith(fetchImpl, urls.cuiRelease, stagedFile);
+    beautifyFile(stagedFile);
     const destination = join(refsDir, 'releases', 'cui.user.js');
-    await downloadFileWith(fetchImpl, urls.cuiRelease, destination);
-    beautifyFile(destination);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(stagedFile, destination);
     ok('CUI release', 'releases/cui.user.js', urls.cuiRelease);
   }
 
   async function fetchOlBundle() {
-    const destination = join(refsDir, 'ol', 'ol.js');
+    if (!vendorInfo.urls.olBundle) {
+      warn('Could not detect OpenLayers script URL in game HTML; skipped vendor download.');
+      return;
+    }
+    const destination = join(stageVendorsDir, 'ol', 'ol.js');
     await downloadFileWith(fetchImpl, vendorInfo.urls.olBundle, destination);
     beautifyFile(destination);
     const bundleLabel = posix.basename(new URL(vendorInfo.urls.olBundle).pathname);
@@ -675,34 +917,46 @@ export async function fetchRefs(options = {}) {
   }
 
   async function fetchToastify() {
-    const scriptDest = join(refsDir, 'toastify', 'toastify.js');
-    await downloadFileWith(fetchImpl, vendorInfo.urls.toastifyBundle, scriptDest);
-    beautifyFile(scriptDest);
-    ok('Toastify script', 'toastify/toastify.js', vendorInfo.urls.toastifyBundle);
+    if (vendorInfo.urls.toastifyBundle) {
+      const scriptDest = join(stageVendorsDir, 'toastify', 'toastify.js');
+      await downloadFileWith(fetchImpl, vendorInfo.urls.toastifyBundle, scriptDest);
+      beautifyFile(scriptDest);
+      ok('Toastify script', 'toastify/toastify.js', vendorInfo.urls.toastifyBundle);
+    } else {
+      warn('Could not detect Toastify script URL in game HTML; skipped vendor download.');
+    }
 
-    const stylesDest = join(refsDir, 'toastify', 'toastify.css');
-    await downloadFileWith(fetchImpl, vendorInfo.urls.toastifyStyles, stylesDest);
-    prettifyFile(stylesDest, 'css');
-    ok('Toastify styles', 'toastify/toastify.css', vendorInfo.urls.toastifyStyles);
+    if (vendorInfo.urls.toastifyStyles) {
+      const stylesDest = join(stageVendorsDir, 'toastify', 'toastify.css');
+      await downloadFileWith(fetchImpl, vendorInfo.urls.toastifyStyles, stylesDest);
+      prettifyFile(stylesDest, 'css');
+      ok('Toastify styles', 'toastify/toastify.css', vendorInfo.urls.toastifyStyles);
+    } else {
+      warn('Could not detect Toastify stylesheet URL in game HTML; skipped vendor download.');
+    }
   }
 
   async function fetchI18next() {
-    const destination = join(refsDir, 'i18next', 'i18next.js');
+    if (!vendorInfo.urls.i18nextBundle) {
+      warn('Could not detect i18next script URL in game HTML; skipped vendor download.');
+      return;
+    }
+    const destination = join(stageVendorsDir, 'i18next', 'i18next.js');
     await downloadFileWith(fetchImpl, vendorInfo.urls.i18nextBundle, destination);
     beautifyFile(destination);
     ok('i18next', 'i18next/i18next.js', vendorInfo.urls.i18nextBundle);
   }
 
-  async function fetchRemainingGameAssets(html) {
+  async function fetchRemainingGameAssets(html, versionLabel) {
     const scriptRelativeUrl = extractGameScriptUrl(html);
     if (scriptRelativeUrl) {
       const scriptUrl = new URL(scriptRelativeUrl, urls.gamePage).href;
-      const scriptDest = join(refsDir, 'game', 'script.js');
+      const scriptDest = join(stageGameDir, 'script.js');
       try {
         await downloadFileWith(fetchImpl, scriptUrl, scriptDest);
         prettifyFile(scriptDest, 'babel');
         gameAssetUrls['script.js'] = scriptUrl;
-        ok('Game script', 'game/script.js', scriptUrl);
+        ok('Game script', `game/${versionLabel}/script.js`, scriptUrl);
       } catch (error) {
         gameAndVendorsComplete = false;
         fail('Game script', scriptUrl, error.message);
@@ -719,12 +973,12 @@ export async function fetchRefs(options = {}) {
     const stylesRelativeUrl = extractGameStylesUrl(html);
     if (stylesRelativeUrl) {
       const stylesUrl = new URL(stylesRelativeUrl, urls.gamePage).href;
-      const stylesDest = join(refsDir, 'game', 'style.css');
+      const stylesDest = join(stageGameDir, 'style.css');
       try {
         await downloadFileWith(fetchImpl, stylesUrl, stylesDest);
         prettifyFile(stylesDest, 'css');
         gameAssetUrls['style.css'] = stylesUrl;
-        ok('Game styles', 'game/style.css', stylesUrl);
+        ok('Game styles', `game/${versionLabel}/style.css`, stylesUrl);
       } catch (error) {
         gameAndVendorsComplete = false;
         fail('Game styles', stylesUrl, error.message);
@@ -746,11 +1000,11 @@ export async function fetchRefs(options = {}) {
       for (const language of languages) {
         const languageUrl = new URL(`i18n/${language}.json${query}`, urls.gamePage).href;
         const relativePath = `i18n/${language}.json`;
-        const destination = join(refsDir, 'game', relativePath);
+        const destination = join(stageGameDir, relativePath);
         await downloadFileWith(fetchImpl, languageUrl, destination);
         prettifyFile(destination, 'json');
         gameAssetUrls[relativePath] = languageUrl;
-        ok(`Game translations (${language})`, `game/${relativePath}`, languageUrl);
+        ok(`Game translations (${language})`, `game/${versionLabel}/${relativePath}`, languageUrl);
       }
     } catch (error) {
       gameAndVendorsComplete = false;
@@ -763,58 +1017,55 @@ export async function fetchRefs(options = {}) {
     fetchCuiSources().catch((error) => fail('CUI sources', urls.cuiSource, error.message)),
     fetchEuiRelease().catch((error) => fail('EUI release', urls.euiRelease, error.message)),
     fetchCuiRelease().catch((error) => fail('CUI release', urls.cuiRelease, error.message)),
-    fetchOlBundle().catch((error) => {
-      gameAndVendorsComplete = false;
-      fail('OL bundle', vendorInfo.urls.olBundle, error.message);
-    }),
-    fetchToastify().catch((error) => {
-      gameAndVendorsComplete = false;
-      fail('Toastify', vendorInfo.urls.toastifyBundle, error.message);
-    }),
-    fetchI18next().catch((error) => {
-      gameAndVendorsComplete = false;
-      fail('i18next', vendorInfo.urls.i18nextBundle, error.message);
-    }),
   ];
-  if (gameHtml !== null) {
-    tasks.push(fetchRemainingGameAssets(gameHtml));
+  if (gameAndVendorsComplete && gameHtml !== null && currentVersion !== null) {
+    tasks.push(
+      fetchOlBundle().catch((error) => {
+        gameAndVendorsComplete = false;
+        fail('OL bundle', vendorInfo.urls.olBundle ?? urls.gamePage, error.message);
+      }),
+      fetchToastify().catch((error) => {
+        gameAndVendorsComplete = false;
+        fail(
+          'Toastify',
+          vendorInfo.urls.toastifyBundle ?? vendorInfo.urls.toastifyStyles ?? urls.gamePage,
+          error.message,
+        );
+      }),
+      fetchI18next().catch((error) => {
+        gameAndVendorsComplete = false;
+        fail('i18next', vendorInfo.urls.i18nextBundle ?? urls.gamePage, error.message);
+      }),
+      fetchRemainingGameAssets(gameHtml, currentVersion),
+    );
   }
   await Promise.allSettled(tasks);
 
+  const priorVersions = existingVersionsBeforeFetch.filter((version) => version !== currentVersion);
+  const previousVersion = priorVersions.length > 0 ? priorVersions[priorVersions.length - 1] : null;
+
   let gameManifest = null;
-  if (gameHtml !== null) {
-    /*
-     * Копируем внешние пакеты внутрь refs/game/vendors/, чтобы дерево refs/game/
-     * совпадало с refs/game_<version>/ и git diff --no-index сравнивал их без шума.
-     */
-    await copyVendorsIntoGameDir(refsDir, join(refsDir, 'game'));
+  if (gameAndVendorsComplete && gameHtml !== null && currentVersion !== null) {
+    await copyVendorsIntoSnapshotDir(stageVendorsDir, stageGameDir);
 
     const manualDumps = {
       'dom/body.html': evaluateManualDump({
         relativePath: 'dom/body.html',
         filePath: join(refsDir, 'game', 'dom', 'body.html'),
         stubContent: BODY_HTML_STUB,
-        previousManifest,
-        previousVersion,
+        baselineManifest,
+        baselineVersion,
         currentVersion,
       }),
       'css/variables.css': evaluateManualDump({
         relativePath: 'css/variables.css',
         filePath: join(refsDir, 'game', 'css', 'variables.css'),
         stubContent: VARIABLES_CSS_STUB,
-        previousManifest,
-        previousVersion,
+        baselineManifest,
+        baselineVersion,
         currentVersion,
       }),
     };
-
-    for (const [relativePath, dumpInfo] of Object.entries(manualDumps)) {
-      if (dumpInfo.stale) {
-        const message = `Manual dump game/${relativePath} was captured for SBG ${dumpInfo.capturedForVersion ?? 'unknown'} (current: ${currentVersion}).`;
-        warnings.push(message);
-        logger.warn(`  Warning: ${message}`);
-      }
-    }
 
     const vendorUrlMap = {
       'vendors/ol/ol.js': vendorInfo.urls.olBundle,
@@ -824,36 +1075,55 @@ export async function fetchRefs(options = {}) {
     };
 
     gameManifest = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       version: currentVersion,
       previousVersion,
       i18nRevision: extractI18nRevision(gameHtml),
-      assets: await buildAssetHashes(join(refsDir, 'game'), gameAssetUrls),
-      vendors: await buildAssetHashes(join(refsDir, 'game'), vendorUrlMap),
+      assets: await buildAssetHashes(stageGameDir, gameAssetUrls),
+      vendors: await buildAssetHashes(stageGameDir, vendorUrlMap),
       vendorSources: vendorInfo.sources,
       manualDumps,
     };
 
     await writeFile(
-      join(refsDir, 'game', 'manifest.json'),
+      join(stageGameDir, 'manifest.json'),
       `${JSON.stringify(gameManifest, null, 2)}\n`,
       'utf8',
     );
 
-    if (
-      gameAndVendorsComplete &&
-      currentVersion !== null &&
-      SAFE_VERSION_PATTERN.test(currentVersion)
-    ) {
-      const snapshotDir = join(refsDir, `game_${currentVersion}`);
-      await rm(snapshotDir, { recursive: true, force: true });
-      await copyRecursive(join(refsDir, 'game'), snapshotDir);
-      ok(`Game snapshot (${currentVersion})`, `game_${currentVersion}/`, urls.gamePage);
+    if (isCompleteGameSnapshotDir(stageGameDir, currentVersion)) {
+      for (const [relativePath, dumpInfo] of Object.entries(manualDumps)) {
+        if (dumpInfo.stale) {
+          warn(
+            `Manual dump game/${relativePath} was captured for SBG ${dumpInfo.capturedForVersion ?? 'unknown'} (current: ${currentVersion}).`,
+          );
+        }
+      }
+
+      const targetSnapshotDir = join(refsDir, 'game', currentVersion);
+      await rm(targetSnapshotDir, { recursive: true, force: true });
+      await copyRecursive(stageGameDir, targetSnapshotDir);
+
+      for (const vendorDirName of ['ol', 'toastify', 'i18next']) {
+        const stagedVendor = join(stageVendorsDir, vendorDirName);
+        const topVendor = join(refsDir, vendorDirName);
+        await rm(topVendor, { recursive: true, force: true });
+        if (existsSync(stagedVendor)) {
+          await copyRecursive(stagedVendor, topVendor);
+        }
+      }
+
+      ok(`Game snapshot (${currentVersion})`, `game/${currentVersion}/`, urls.gamePage);
+    } else {
+      gameManifest = null;
+      fail('Game snapshot validation', urls.gamePage, 'Staged game snapshot is incomplete');
     }
   }
 
-  const snapshots = listGameSnapshotNames(refsDir);
-  const readme = generateReadme(manifest, snapshots, currentVersion);
+  const snapshots = listCompleteGameVersions(refsDir);
+  const activeVersion =
+    gameManifest?.version ?? (snapshots.length > 0 ? snapshots[snapshots.length - 1] : null);
+  const readme = generateReadme(manifest, snapshots, activeVersion);
   await writeFile(join(refsDir, 'README.md'), readme, 'utf8');
   logger.log('  OK: README.md');
 
@@ -867,7 +1137,7 @@ export async function fetchRefs(options = {}) {
   return {
     manifest,
     gameManifest,
-    currentVersion,
+    currentVersion: gameManifest?.version ?? null,
     previousVersion,
     snapshots,
     warnings,

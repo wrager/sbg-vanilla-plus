@@ -141,21 +141,22 @@ interface IFeatureModule {
 
 **Автоматическое содержимое** (скачивается скриптом):
 
-| Что           | Расположение                | Описание                                                                  |
-| ------------- | --------------------------- | ------------------------------------------------------------------------- |
-| EUI исходники | `refs/eui/src/`             | TypeScript-исходники из GitHub                                            |
-| CUI исходники | `refs/cui/`                 | `index.js` + `styles.css` из GitHub                                       |
-| EUI релиз     | `refs/releases/eui.user.js` | Собранный бандл (beautified)                                              |
-| CUI релиз     | `refs/releases/cui.user.js` | Собранный бандл (beautified)                                              |
-| OpenLayers    | `refs/ol/ol.js`             | UMD-бандл из `index.html` игры (beautified)                               |
-| Toastify      | `refs/toastify/`            | `toastify.js` (beautified) + `toastify.css` — библиотека уведомлений игры |
-| i18next       | `refs/i18next/i18next.js`   | Бандл i18n игры (beautified)                                              |
-| HTML игры     | `refs/game/index.html`      | Статический HTML страницы                                                 |
-| Скрипт игры   | `refs/game/script.js`       | Основной скрипт (beautified)                                              |
-| Стили игры    | `refs/game/style.css`       | Бандл `style@<версия>.<hash>.css`                                         |
-| Переводы игры | `refs/game/i18n/`           | `<lng>.json` по списку из `/i18n/meta.json`                               |
-| Манифест игры | `refs/game/manifest.json`   | Версия игры, URL и SHA-256 ассетов/библиотек, свежесть ручных дампов      |
-| Архивы версий | `refs/game_<версия>/`       | Автоматические снимки каждой полной версии игры вместе с `vendors/`       |
+| Что           | Расположение                       | Описание                                                                  |
+| ------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| EUI исходники | `refs/eui/src/`                    | TypeScript-исходники из GitHub                                            |
+| CUI исходники | `refs/cui/`                        | `index.js` + `styles.css` из GitHub                                       |
+| EUI релиз     | `refs/releases/eui.user.js`        | Собранный бандл (beautified)                                              |
+| CUI релиз     | `refs/releases/cui.user.js`        | Собранный бандл (beautified)                                              |
+| OpenLayers    | `refs/ol/ol.js`                    | UMD-бандл из `index.html` игры (beautified)                               |
+| Toastify      | `refs/toastify/`                   | `toastify.js` (beautified) + `toastify.css` - библиотека уведомлений игры |
+| i18next       | `refs/i18next/i18next.js`          | Бандл i18n игры (beautified)                                              |
+| Снимки игры   | `refs/game/<версия>/`              | Полные версионированные снимки каждой версии игры (текущей и предыдущих)  |
+| HTML игры     | `refs/game/<версия>/index.html`    | Статический HTML страницы                                                 |
+| Скрипт игры   | `refs/game/<версия>/script.js`     | Основной скрипт (beautified)                                              |
+| Стили игры    | `refs/game/<версия>/style.css`     | Бандл `style@<версия>.<hash>.css`                                         |
+| Переводы игры | `refs/game/<версия>/i18n/`         | `<lng>.json` по списку из `/i18n/meta.json`                               |
+| Пакеты версии | `refs/game/<версия>/vendors/`      | Копии `ol`, `toastify` и `i18next`, привязанные к этой версии игры        |
+| Манифест игры | `refs/game/<версия>/manifest.json` | Версия игры, URL и SHA-256 ассетов/библиотек, свежесть ручных дампов      |
 
 **Ручное содержимое** (добавляет пользователь):
 
