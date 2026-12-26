@@ -12,8 +12,8 @@
 
 .svp-draw-tools-toolbar {
   position: fixed;
-  top: 122px;
-  left: 3px;
+  top: 138px;
+  right: 3px;
   /* Игровой попап точки рендерится на `z-index: 3`. Чтобы тулбар не перекрывал
      попап, он держится строго ниже (2). На copy-fallback модалку и тосты это
      не влияет — у них собственные более высокие z-index'ы. */
@@ -37,13 +37,11 @@
   display: flex;
 }
 
-/* Когда enhancedMainScreen активен (`.topleft-container.svp-compact`),
-   self-info компактируется и занимает меньше вертикального места. Тулбар
-   поднимается выше и сдвигается правее, в позицию, где раньше стоял по
-   умолчанию (до того как мы подвинули его под полноразмерное self-info). */
+/* При активном enhancedMainScreen шапка игрока занимает меньше высоты,
+   поэтому тулбар поднимается ближе к верхней кромке экрана. */
 .svp-draw-tools-toolbar.svp-draw-tools-toolbar-compact-position {
-  top: 56px;
-  left: 8px;
+  top: 72px;
+  right: 8px;
 }
 
 .svp-draw-tools-tool-button {

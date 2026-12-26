@@ -33,7 +33,7 @@
 - Карта: `getOlMap()` из `src/core/olMap.ts`
 - Слой рисования: отдельный `Vector` layer c `name='svp-draw-tools'`
 - Сериализация: `iitcFormat.ts` (parse/stringify + type guard)
-- UI: floating OL-control под `.region-picker` + toolbar в `document.body`. Позиционирование control'а - чисто CSS (`top: 50%` + `transform: translateY(200%)`), без JS-вычислений; на узких viewport дублируются игровые `@media`-правила, чтобы кнопка совпадала с `.region-picker` button по размеру. MutationObserver на parent picker'а (без subtree) переподцепляет control'а к актуальному picker'у через `querySelector`, если игра пересоздаёт DOM
+- UI: floating OL-control под `.region-picker` на правой кромке экрана (через `core/olControlStack.ts`) + toolbar в `document.body`, выровненный по правому краю под кнопкой слоёв. Позиционирование control'а задаёт CSS стека (`top: 50%; right: 0.5em`, `pointer-events: auto`), без JS-вычислений; на узких viewport дублируются игровые `@media`-правила, чтобы кнопка совпадала с `.region-picker` button по размеру. `olControlStack` наблюдает за прямыми детьми `document.body` и поддеревом `#map`, монтируя и переподцепляя control к `RegionsCounterControl` внутри `.ol-overlaycontainer-stopevent`
 - Иконки кнопок: свои inline-SVG из `drawToolsIcons.ts`, наследуют `currentColor` от темы
 - Блокировка открытия точки при выбранном инструменте: модуль регистрирует перехватчик единой обёртки `forEachFeatureAtPixel` (`registerForEachFeatureAtPixelInterceptor` из `core/olMap.ts`); для любого режима, кроме `none`, перехватчик прячет features слоя `points`. Игровой `map.on('click')` собирает попадания по `points` (refs/game/script.js:536) и при пустом наборе не вызывает `showInfo` и не пересобирает `near_points`; в режиме `none` эффект самовосстанавливается. Вместе с точками прячутся попадания без слоя: sketch-оверлеи интеракций Draw и Modify живут через `layer.setMap()`, OL отдаёт такое попадание с `layer === null` (refs/ol/ol.js:7691), а игровой обработчик читает имя слоя безусловно и падает с `TypeError`. Единый реестр вместо собственной обёртки - чтобы не конфликтовать с `largerPointTapArea`, который патчит тот же метод
 - Перетаскивание вершины в режиме правки захватывает жест карты через `lockMapGesture()` из `core/mapGestureLock.ts` (между `modifystart` и `modifyend`), чтобы `singleFingerRotation` не поворачивал карту тем же движением пальца. Выход из режима и `disable()` посреди перетаскивания снимают захват сами: `modifyend` в этом случае уже не придёт
@@ -44,3 +44,5 @@
 - Нет маркеров и кругов
 - Нет выбора формата импорта/экспорта (только IITC JSON)
 - Snap привязывает каждую вершину к ближайшей видимой точке на карте; если точек нет — вершина остаётся на месте
+
+🤖 Generated with Claude Opus 4.7 (1M context) and Claude Opus 5 (1M context) and Gemini 4 Carbon (High)

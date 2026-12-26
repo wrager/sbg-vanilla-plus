@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   IOlFeature,
   IOlInteraction,
@@ -346,6 +348,43 @@ describe('drawTools module', () => {
     expect(freshPicker.nextElementSibling).toBe(control);
   });
 
+  test('mounts and re-attaches OL-control inside #map > .ol-viewport > .ol-overlaycontainer-stopevent', async () => {
+    document.querySelector('.region-picker')?.remove();
+    await drawTools.enable();
+    expect(document.querySelector('.svp-draw-tools-control')).toBeNull();
+
+    const mapRoot = document.getElementById('map');
+    const mountOverlayPicker = (): { viewport: HTMLDivElement; picker: HTMLDivElement } => {
+      const viewport = document.createElement('div');
+      viewport.className = 'ol-viewport';
+      const stopEventContainer = document.createElement('div');
+      stopEventContainer.className = 'ol-overlaycontainer-stopevent';
+      const picker = document.createElement('div');
+      picker.className = 'region-picker ol-unselectable ol-control';
+      picker.appendChild(document.createElement('button'));
+      stopEventContainer.appendChild(picker);
+      viewport.appendChild(stopEventContainer);
+      mapRoot?.appendChild(viewport);
+      return { viewport, picker };
+    };
+
+    const first = mountOverlayPicker();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 16));
+
+    const control = document.querySelector<HTMLElement>('.svp-draw-tools-control');
+    expect(control).not.toBeNull();
+    expect(first.picker.nextElementSibling).toBe(control);
+
+    first.viewport.remove();
+    const second = mountOverlayPicker();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 16));
+
+    expect(control?.isConnected).toBe(true);
+    expect(second.picker.nextElementSibling).toBe(control);
+  });
+
   describe('toolbar position with enhancedMainScreen', () => {
     test('without .topleft-container.svp-compact: toolbar has no compact-position class', async () => {
       await drawTools.enable();
@@ -390,6 +429,37 @@ describe('drawTools module', () => {
       container.classList.remove('svp-compact');
       await Promise.resolve();
       expect(tb?.classList.contains('svp-draw-tools-toolbar-compact-position')).toBe(false);
+    });
+
+    test('aligns toolbar to the right edge with 16px extra top offset in normal and compact modes', async () => {
+      const style = document.createElement('style');
+      style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
+      document.head.appendChild(style);
+      try {
+        const container = document.createElement('div');
+        container.className = 'topleft-container';
+        document.body.appendChild(container);
+
+        await drawTools.enable();
+        const tb = document.querySelector<HTMLElement>('.svp-draw-tools-toolbar');
+        expect(tb).not.toBeNull();
+        if (!tb) return;
+
+        const normalStyle = getComputedStyle(tb);
+        expect(normalStyle.top).toBe('138px');
+        expect(normalStyle.right).toBe('3px');
+        expect(normalStyle.left).not.toBe('3px');
+
+        container.classList.add('svp-compact');
+        await Promise.resolve();
+
+        const compactStyle = getComputedStyle(tb);
+        expect(compactStyle.top).toBe('72px');
+        expect(compactStyle.right).toBe('8px');
+        expect(compactStyle.left).not.toBe('8px');
+      } finally {
+        style.remove();
+      }
     });
   });
 

@@ -10,7 +10,7 @@
 
 **`improvedNextPointSwipe` активен** (нативный handler подавлен через Hammer-override):
 
-1. Наш priority (`pickNextInRange` из `core/nextPointPicker`) нашёл следующую точку в радиусе действия (45 м) - dismiss, finalize вызовет `window.showInfo` после анимации.
+1. Наш priority (`pickNextInRange` из `core/nextPointPicker`) нашёл следующую точку в радиусе действия (60 м, `INTERACTION_RANGE_METERS` в `core/gameConstants.ts`) - dismiss, finalize вызовет `window.showInfo` после анимации.
 2. Не нашёл - return, фейковая анимация. Переключения не будет.
 
 **`improvedNextPointSwipe` выключен** (нативный handler жив):
@@ -18,7 +18,7 @@
 3. В нашем `nearPointsSnapshot` есть >= 2 точек - dismiss без pending guid. Анимация идёт параллельно нативному handler-у игры, который синхронно в touchend сделает navigation через свой `near_points`. Наш `finalize` ничего не делает.
 4. Иначе - return. Ни native не переключит, ни мы не должны.
 
-`nearPointsSnapshot` - наша копия игрового `near_points`. Игра обновляет `near_points` в обработчике `map.on('click')` (`refs/game/script.js:536-563`): если клик пришёл по фиче слоя `points`, она перезаписывает массив на `visible.filter(isInRange(player))` - снимок точек в радиусе игрока на момент тапа. Native swipe handler на touchend читает уже этот снимок (`refs/game/script.js:737-748`), не пересчитывая на месте: если игрок успел двинуться между тапом и свайпом, native всё равно использует старый снимок. Мы поддерживаем зеркальный `nearPointsSnapshot`, чтобы предиктор dismiss/return совпадал с фактическим решением native handler-а, без расхождений из-за движения игрока.
+`nearPointsSnapshot` - наша копия игрового `near_points`. Игра обновляет `near_points` в обработчике `map.on('click')` скрипта игры: если клик пришёл по фиче слоя `points`, она перезаписывает массив на `visible.filter(f => f.d <= RANGE)` - снимок точек в радиусе игрока на момент тапа. Native swipe handler (`hammer_info`) на touchend читает уже этот снимок, не пересчитывая на месте: если игрок успел двинуться между тапом и свайпом, native всё равно использует старый снимок. Мы поддерживаем зеркальный `nearPointsSnapshot`, чтобы предиктор dismiss/return совпадал с фактическим решением native handler-а, без расхождений из-за движения игрока.
 
 Подписка у нас на `singleclick`, а не на игровой `click`: OL шлёт `click` сразу, а `singleclick` откладывает на 250 мс и подавляет вовсе, если пришёл второй клик (`refs/ol/ol.js:2895-2900`). Снапшот обновляется после игрового `near_points`, а на двойном тапе по точке не обновляется совсем - тогда предиктор даст `return` там, где native переключил бы точку.
 
@@ -65,3 +65,5 @@ State machine `core/popupSwipe` (`idle -> tracking -> swiping -> animating -> id
 ## Настройки
 
 Модуль не имеет настроек. Включён по умолчанию.
+
+🤖 Generated with Claude Opus 4.7 (1M context) and Claude Opus 5 (1M context) and Gemini 4 Carbon (High)

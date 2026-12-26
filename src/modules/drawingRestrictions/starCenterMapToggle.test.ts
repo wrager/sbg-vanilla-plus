@@ -116,6 +116,31 @@ describe('starCenterMapToggle — установка в OL-stack', () => {
     expect(picker?.nextElementSibling).toBe(getControl());
   });
 
+  test('install при пустом #map до создания .ol-viewport монтирует кнопку в .ol-overlaycontainer-stopevent после RegionsCounterControl', async () => {
+    const mapRoot = document.createElement('div');
+    mapRoot.id = 'map';
+    document.body.appendChild(mapRoot);
+
+    installStarCenterMapToggle();
+    expect(getControl()).toBeNull();
+
+    const viewport = document.createElement('div');
+    viewport.className = 'ol-viewport';
+    const stopEventContainer = document.createElement('div');
+    stopEventContainer.className = 'ol-overlaycontainer-stopevent';
+    const picker = document.createElement('div');
+    picker.className = 'region-picker ol-unselectable ol-control';
+    picker.appendChild(document.createElement('button'));
+    stopEventContainer.appendChild(picker);
+    viewport.appendChild(stopEventContainer);
+    mapRoot.appendChild(viewport);
+    await flushRaf();
+
+    const control = getControl();
+    expect(control?.parentElement).toBe(stopEventContainer);
+    expect(picker.nextElementSibling).toBe(control);
+  });
+
   test('повторный install без uninstall - no-op', () => {
     createMapWithRegionPicker();
     installStarCenterMapToggle();

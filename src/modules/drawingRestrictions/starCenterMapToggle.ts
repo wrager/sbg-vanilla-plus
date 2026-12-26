@@ -68,12 +68,11 @@ function onToggleClick(): void {
 }
 
 function createControl(): HTMLDivElement {
-  // Структура 1-в-1 как у `.region-picker` (div.ol-unselectable.ol-control >
-  // button), чтобы наследовать игровые стили OL-кнопок (background, border,
-  // размер). Класс `region-picker` сознательно НЕ добавляем: игра через
-  // jQuery навешивает на все `.region-picker` свой click-handler toggle
-  // регионов, наш control не должен попасть туда. Размеры/SVG-sizing
-  // приходят из общего olControlStack (`.svp-ol-stack-item button`).
+  /*
+   * Структура `div.ol-unselectable.ol-control > button` наследует стили кнопок карты.
+   * Класс `region-picker` не добавляем, чтобы кнопку не захватывали игровой стиль
+   * `.region-picker` и поиск опорного контрола в `olControlStack`.
+   */
   const element = document.createElement('div');
   element.className = `${CONTROL_CLASS} ol-unselectable ol-control`;
   const button = document.createElement('button');
