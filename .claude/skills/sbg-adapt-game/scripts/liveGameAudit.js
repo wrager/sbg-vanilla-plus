@@ -413,8 +413,10 @@
         baseLayerDataCode: baseLayerElement ? baseLayerElement.getAttribute('data-code') : null,
       },
       domAnchors: {
+        mapRoot: document.getElementById('map') !== null,
         olViewport: document.querySelector('.ol-viewport') !== null,
         olLayerBase: baseLayerElement !== null,
+        regionPicker: document.querySelector('.region-picker') !== null,
         infoPopup: document.querySelector('.info') !== null,
         infoButtons: document.querySelector('.i-buttons') !== null,
         infoStatTools: document.querySelector('.i-stat__tools') !== null,

@@ -67,7 +67,7 @@ describe('liveGameAudit', () => {
 
   it('distinguishes disabled SVP from game globals after the game removes the hash', () => {
     document.body.innerHTML =
-      '<span id="self-info__inv"></span><span id="self-info__inv-lim"></span>';
+      '<div id="map"><div class="region-picker ol-unselectable ol-control"></div></div><span id="self-info__inv"></span><span id="self-info__inv-lim"></span>';
     const { report, log } = runAudit([], {
       readSession: (key) => (key === 'svp_disabled' ? '1' : null),
       resources: [
@@ -87,7 +87,14 @@ describe('liveGameAudit', () => {
         settingsEntryPresent: false,
         windowShowInfo: 'undefined',
       },
-      runtime: { domAnchors: { selfInventoryCounter: true, selfInventoryLimit: true } },
+      runtime: {
+        domAnchors: {
+          mapRoot: true,
+          regionPicker: true,
+          selfInventoryCounter: true,
+          selfInventoryLimit: true,
+        },
+      },
     });
     expect(report).not.toHaveProperty('runtime.globals.windowShowInfo');
     expect(JSON.stringify([report, log.mock.calls])).not.toContain('private-query');
@@ -113,7 +120,14 @@ describe('liveGameAudit', () => {
         settingsEntryPresent: true,
         windowShowInfo: 'function',
       },
-      runtime: { domAnchors: { selfInventoryCounter: false, selfInventoryLimit: false } },
+      runtime: {
+        domAnchors: {
+          mapRoot: false,
+          regionPicker: false,
+          selfInventoryCounter: false,
+          selfInventoryLimit: false,
+        },
+      },
     });
     expect(showInfo).not.toHaveBeenCalled();
   });
