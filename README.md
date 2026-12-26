@@ -87,7 +87,7 @@ Codex и Claude Code используют общую точку входа **[AG
 допустимо только пассивное наблюдение: перезагрузку, клики, жесты и другие игровые
 действия выполняет пользователь. Подробности — в [правилах](docs/agent/rules.md).
 
-Проектные скиллы `sbg-new-module`, `sbg-release` и `sbg-announce` доступны обоим агентам после клонирования. Вызывайте их через `$sbg-…` в Codex или `/sbg-…` в Claude Code. Исходники — `.agents/skills/`, копии для Claude — `.claude/skills/`; после правки исходников выполните `npm run skills:sync`. CI проверяет их соответствие. Примеры вызовов и порядок обновления — в [инструкции для агентов](docs/agent/README.md).
+Проектные скиллы `sbg-new-module`, `sbg-adapt-game`, `sbg-release` и `sbg-announce` доступны обоим агентам после клонирования. Вызывайте их через `$sbg-…` в Codex или `/sbg-…` в Claude Code. Исходники — `.agents/skills/`, копии для Claude — `.claude/skills/`; после правки исходников выполните `npm run skills:sync`. CI проверяет их соответствие. Примеры вызовов и порядок обновления — в [инструкции для агентов](docs/agent/README.md).
 
 ```bash
 npm ci             # Node.js 24 LTS >=24.15 (.node-version)

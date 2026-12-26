@@ -7,6 +7,7 @@ Codex, Claude Code и Cursor используют общие правила и �
 | [context.md](context.md)       | Архитектура, паттерны, с чего начинать задачу             |
 | [rules.md](rules.md)           | Полные правила проекта (CI, модули, релизы, исследование) |
 | [new-module.md](new-module.md) | Сценарий создания модуля                                  |
+| [adapt-game.md](adapt-game.md) | Сценарий адаптации к новой версии игры                    |
 | [release.md](release.md)       | Сценарий релиза                                           |
 | [announce.md](announce.md)     | Сценарий текстового анонса                                |
 
@@ -25,11 +26,12 @@ Codex, Claude Code и Cursor используют общие правила и �
 Это тот же набор тестов с последовательным запуском и кэшем внутри игнорируемого
 `node_modules/`.
 
-| Задача         | Codex                          | Claude Code                    | Cursor                     |
-| -------------- | ------------------------------ | ------------------------------ | -------------------------- |
-| Новый модуль   | `$sbg-new-module keepScreenOn` | `/sbg-new-module keepScreenOn` | `/new-module keepScreenOn` |
-| Релиз          | `$sbg-release`                 | `/sbg-release`                 | `/release`                 |
-| Анонс с версии | `$sbg-announce 0.2.0`          | `/sbg-announce 0.2.0`          | `/announce 0.2.0`          |
+| Задача                 | Codex                          | Claude Code                    | Cursor                     |
+| ---------------------- | ------------------------------ | ------------------------------ | -------------------------- |
+| Новый модуль           | `$sbg-new-module keepScreenOn` | `/sbg-new-module keepScreenOn` | `/new-module keepScreenOn` |
+| Адаптация к версии SBG | `$sbg-adapt-game 0.7.3`        | `/sbg-adapt-game 0.7.3`        | `/adapt-game 0.7.3`        |
+| Релиз                  | `$sbg-release`                 | `/sbg-release`                 | `/release`                 |
+| Анонс с версии         | `$sbg-announce 0.2.0`          | `/sbg-announce 0.2.0`          | `/announce 0.2.0`          |
 
 Команды вводятся в чате агента, не в терминале. Для нового модуля добавляй описание
 желаемого поведения. Можно сформулировать задачу обычным текстом: описания скиллов

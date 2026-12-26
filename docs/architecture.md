@@ -141,28 +141,30 @@ interface IFeatureModule {
 
 **Автоматическое содержимое** (скачивается скриптом):
 
-| Что           | Расположение                | Описание                                                                  |
-| ------------- | --------------------------- | ------------------------------------------------------------------------- |
-| EUI исходники | `refs/eui/src/`             | TypeScript-исходники из GitHub                                            |
-| CUI исходники | `refs/cui/`                 | `index.js` + `styles.css` из GitHub                                       |
-| EUI релиз     | `refs/releases/eui.user.js` | Собранный бандл (beautified)                                              |
-| CUI релиз     | `refs/releases/cui.user.js` | Собранный бандл (beautified)                                              |
-| OpenLayers    | `refs/ol/ol.js`             | UMD-бандл v10.6.0 (beautified)                                            |
-| Toastify      | `refs/toastify/`            | `toastify.js` (beautified) + `toastify.css` — библиотека уведомлений игры |
-| i18next       | `refs/i18next/i18next.js`   | Бандл i18n игры (beautified)                                              |
-| HTML игры     | `refs/game/index.html`      | Статический HTML страницы                                                 |
-| Скрипт игры   | `refs/game/script.js`       | Основной скрипт (beautified)                                              |
-| Стили игры    | `refs/game/style.css`       | Бандл `style@<версия>.<hash>.css`                                         |
-| Переводы игры | `refs/game/i18n/`           | `<lng>.json` по списку из `/i18n/meta.json`                               |
+| Что           | Расположение                       | Описание                                                                  |
+| ------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| EUI исходники | `refs/eui/src/`                    | TypeScript-исходники из GitHub                                            |
+| CUI исходники | `refs/cui/`                        | `index.js` + `styles.css` из GitHub                                       |
+| EUI релиз     | `refs/releases/eui.user.js`        | Собранный бандл (beautified)                                              |
+| CUI релиз     | `refs/releases/cui.user.js`        | Собранный бандл (beautified)                                              |
+| OpenLayers    | `refs/ol/ol.js`                    | UMD-бандл из `index.html` игры (beautified)                               |
+| Toastify      | `refs/toastify/`                   | `toastify.js` (beautified) + `toastify.css` - библиотека уведомлений игры |
+| i18next       | `refs/i18next/i18next.js`          | Бандл i18n игры (beautified)                                              |
+| Снимки игры   | `refs/game/<версия>/`              | Полные версионированные снимки каждой версии игры (текущей и предыдущих)  |
+| HTML игры     | `refs/game/<версия>/index.html`    | Статический HTML страницы                                                 |
+| Скрипт игры   | `refs/game/<версия>/script.js`     | Основной скрипт (beautified)                                              |
+| Стили игры    | `refs/game/<версия>/style.css`     | Бандл `style@<версия>.<hash>.css`                                         |
+| Переводы игры | `refs/game/<версия>/i18n/`         | `<lng>.json` по списку из `/i18n/meta.json`                               |
+| Пакеты версии | `refs/game/<версия>/vendors/`      | Копии `ol`, `toastify` и `i18next`, привязанные к этой версии игры        |
+| Манифест игры | `refs/game/<версия>/manifest.json` | Версия игры, URL и SHA-256 ассетов/библиотек, свежесть ручных дампов      |
 
 **Ручное содержимое** (добавляет пользователь):
 
-| Что                   | Расположение          | Описание                                        |
-| --------------------- | --------------------- | ----------------------------------------------- |
-| DOM после рендера     | `refs/game/dom/`      | Дампы из DevTools (Copy outerHTML)              |
-| CSS-переменные        | `refs/game/css/`      | `:root` custom properties (экспорт из DevTools) |
-| Снимок прошлой версии | `refs/game_<версия>/` | Сервер отдаёт только текущую версию игры        |
-| Скриншоты UI          | `refs/screenshots/`   | Визуальный контекст интерфейса                  |
+| Что               | Расположение        | Описание                                        |
+| ----------------- | ------------------- | ----------------------------------------------- |
+| DOM после рендера | `refs/game/dom/`    | Дампы из DevTools (Copy outerHTML)              |
+| CSS-переменные    | `refs/game/css/`    | `:root` custom properties (экспорт из DevTools) |
+| Скриншоты UI      | `refs/screenshots/` | Визуальный контекст интерфейса                  |
 
 При повторном запуске `refs:fetch` ручное содержимое сохраняется.
 
@@ -248,4 +250,4 @@ src/
 заметки, main, версию и хеш содержимого. Publish повторяет проверку для точного SHA
 squash-коммита. Подробнее в [процессе релиза](releasing.md).
 
-🤖 Generated with GPT-6.1 Sol, GPT 6.2 Astra and Gemini 4 Neon and GPT 6.2 Sol and Gemini 4 Helium (High) and Gemini 4 Carbon (High)
+🤖 Generated with GPT-6.1 Sol, GPT 6.2 Astra, Gemini 4 Neon, GPT 6.2 Sol, Gemini 4 Helium (High) and Gemini 4 Carbon (High)
