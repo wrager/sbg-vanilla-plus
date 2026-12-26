@@ -39,6 +39,19 @@ const BODY_HTML_STUB = [
 const VARIABLES_CSS_STUB = [
   '/*',
   ' * :root CSS custom properties of the game.',
+  ' * Static :root and dark-theme variables are already downloaded into refs/game/<version>/style.css.',
+  ' * Capture this file only when inspecting runtime-computed CSS variables from DevTools:',
+  ' * 1. Open https://sbg-game.ru/app/ in browser',
+  ' * 2. Open DevTools -> Console',
+  " * 3. Run: console.log([...document.styleSheets].flatMap(s => { try { return [...s.cssRules] } catch { return [] } }).filter(r => r.selectorText?.startsWith(':root')).map(r => r.cssText).join('\\n'))",
+  ' * 4. Replace this file contents with the result',
+  ' */',
+  '',
+].join('\n');
+
+const LEGACY_VARIABLES_CSS_STUB = [
+  '/*',
+  ' * :root CSS custom properties of the game.',
   ' * Variables are set dynamically via JS, so they cannot be extracted automatically.',
   ' * How to get:',
   ' * 1. Open https://sbg-game.ru/app/ in browser',
@@ -367,23 +380,29 @@ function normalizeStubComparisonText(text) {
   return normalizeLineEndings(text).replaceAll(String.fromCharCode(0x2192), '->').trim();
 }
 
-function isStubText(rawText, stubContent) {
-  return normalizeStubComparisonText(rawText) === normalizeStubComparisonText(stubContent);
+function isStubText(rawText, stubContent, legacyStubs = []) {
+  const normalized = normalizeStubComparisonText(rawText);
+  if (normalized === normalizeStubComparisonText(stubContent)) return true;
+  return legacyStubs.some((legacy) => normalized === normalizeStubComparisonText(legacy));
 }
 
 async function rescueManualDumpsFromLegacyDir(legacyGameDir, targetGameRoot) {
   const candidates = [
-    { relativePath: join('dom', 'body.html'), stub: BODY_HTML_STUB },
-    { relativePath: join('css', 'variables.css'), stub: VARIABLES_CSS_STUB },
+    { relativePath: join('dom', 'body.html'), stub: BODY_HTML_STUB, legacyStubs: [] },
+    {
+      relativePath: join('css', 'variables.css'),
+      stub: VARIABLES_CSS_STUB,
+      legacyStubs: [LEGACY_VARIABLES_CSS_STUB],
+    },
   ];
-  for (const { relativePath, stub } of candidates) {
+  for (const { relativePath, stub, legacyStubs } of candidates) {
     const sourceFile = join(legacyGameDir, relativePath);
     const sourceText = readTextIfExists(sourceFile);
-    if (sourceText === null || isStubText(sourceText, stub)) continue;
+    if (sourceText === null || isStubText(sourceText, stub, legacyStubs)) continue;
 
     const targetFile = join(targetGameRoot, relativePath);
     const targetText = readTextIfExists(targetFile);
-    if (targetText === null || isStubText(targetText, stub)) {
+    if (targetText === null || isStubText(targetText, stub, legacyStubs)) {
       await mkdir(dirname(targetFile), { recursive: true });
       await writeFile(targetFile, sourceText, 'utf8');
     }
@@ -605,6 +624,7 @@ function evaluateManualDump({
   relativePath,
   filePath,
   stubContent,
+  legacyStubs = [],
   baselineManifest,
   baselineVersion,
   currentVersion,
@@ -615,7 +635,7 @@ function evaluateManualDump({
   }
   const normalized = normalizeLineEndings(rawContent);
   const sha256 = sha256Text(normalized);
-  if (isStubText(normalized, stubContent)) {
+  if (isStubText(normalized, stubContent, legacyStubs)) {
     return { isStub: true, sha256, capturedForVersion: null, stale: false };
   }
 
@@ -1061,6 +1081,7 @@ export async function fetchRefs(options = {}) {
         relativePath: 'css/variables.css',
         filePath: join(refsDir, 'game', 'css', 'variables.css'),
         stubContent: VARIABLES_CSS_STUB,
+        legacyStubs: [LEGACY_VARIABLES_CSS_STUB],
         baselineManifest,
         baselineVersion,
         currentVersion,

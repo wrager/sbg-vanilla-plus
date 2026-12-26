@@ -524,7 +524,7 @@ test('archive import isolates single-archive copy errors and cleans leftover .tm
   assert.equal(existsSync(join(refsDir, '.tmp')), false);
 });
 
-test('fetchRefs recognizes legacy Unicode-arrow manual dump stubs as stubs without false staleness warnings', async (t) => {
+test('fetchRefs recognizes legacy Unicode-arrow and pre-style.css manual dump stubs as stubs without false staleness warnings', async (t) => {
   const workspace = await createTempDir(t);
   const refsDir = join(workspace, 'refs');
   const arrow = '\u2192';
@@ -580,4 +580,20 @@ test('fetchRefs recognizes legacy Unicode-arrow manual dump stubs as stubs witho
   assert.equal(result.gameManifest.manualDumps['dom/body.html'].stale, false);
   assert.equal(result.gameManifest.manualDumps['css/variables.css'].isStub, true);
   assert.equal(result.gameManifest.manualDumps['css/variables.css'].stale, false);
+
+  await rm(join(refsDir, 'game', 'css', 'variables.css'), { force: true });
+  const freshStubRun = await fetchRefs({
+    refsDir,
+    primaryRefsDir: null,
+    fetchImpl: createFakeFetch(buildRoutesForVersion({ version: '0.7.3' })),
+    prettifyFile: () => {},
+    beautifyFile: () => {},
+    extractZip: fakeExtractZip,
+    logger: createSilentLogger(),
+  });
+  assert.equal(freshStubRun.gameManifest.manualDumps['css/variables.css'].isStub, true);
+  assert.match(
+    await readFile(join(refsDir, 'game', 'css', 'variables.css'), 'utf8'),
+    /refs\/game\/<version>\/style\.css/,
+  );
 });
