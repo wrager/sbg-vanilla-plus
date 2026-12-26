@@ -12,7 +12,7 @@
 
 .svp-draw-tools-toolbar {
   position: fixed;
-  top: 138px;
+  top: 154px;
   right: 3px;
   /* Игровой попап точки рендерится на `z-index: 3`. Чтобы тулбар не перекрывал
      попап, он держится строго ниже (2). На copy-fallback модалку и тосты это
