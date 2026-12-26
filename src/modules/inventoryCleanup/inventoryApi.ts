@@ -235,8 +235,7 @@ export function updatePointRefCount(): void {
   const ref = cache.find((item) => isInventoryReference(item) && item.l === pointGuid);
   const count = isInventoryReference(ref) ? ref.a : 0;
 
-  // Формат #i-ref: "КЛЮЧ N/100" (ru) или "REF N/100" (en) — число перед "/" всегда
-  // совпадает с количеством. Заменяем через regex, чтобы не зависеть от i18next.
+  // В `#i-ref` число перед `/` хранит текущее количество ключей точки; заменяем его без вызова i18next.
   const currentText = refElement.textContent;
   const updatedText = currentText.replace(/\d+(?=\/)/, String(count));
   if (updatedText !== currentText) {

@@ -12,6 +12,8 @@
  * При ошибке (fetch fail, невалидный скрипт) — загружается оригинал без патчей.
  */
 
+import { setInteractionRangeMeters } from './gameConstants';
+
 declare global {
   interface Window {
     showInfo?: (data: string) => void;
@@ -20,6 +22,7 @@ declare global {
 
 // mobile-check создаёт: s.src = 'script@' + version + '.' + hash + '.js'
 const GAME_SCRIPT_PATTERN = /^script@/;
+const INTERACTION_RANGE_PATTERN = /\bconst\s+RANGE\s*=\s*(\d+(?:\.\d+)?)\b/;
 
 // Патчи: [поисковая строка, замена]. Каждый патч — одна замена.
 const PATCHES: [search: string, replacement: string][] = [
@@ -35,6 +38,13 @@ export function isGameScript(node: Node | string): node is HTMLScriptElement {
     node.type === 'module' &&
     GAME_SCRIPT_PATTERN.test(node.getAttribute('src') ?? '')
   );
+}
+
+export function extractInteractionRangeMeters(source: string): number | null {
+  const match = INTERACTION_RANGE_PATTERN.exec(source);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 export function applyPatches(source: string): { result: string; appliedCount: number } {
@@ -77,6 +87,11 @@ async function patchAndInject(
   try {
     const response = await fetch(originalSrc);
     const source = await response.text();
+
+    const interactionRange = extractInteractionRangeMeters(source);
+    if (interactionRange !== null) {
+      setInteractionRangeMeters(interactionRange);
+    }
 
     const { result, appliedCount } = applyPatches(source);
 

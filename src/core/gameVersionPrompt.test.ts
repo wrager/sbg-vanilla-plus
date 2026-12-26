@@ -69,8 +69,8 @@ describe('ensureSbgVersionSupported', () => {
   });
 
   test.each([
-    { version: '0.7.1', shouldStart: false, confirmCalls: 1 },
-    { version: '0.7.2', shouldStart: true, confirmCalls: 0 },
+    { version: '0.7.2', shouldStart: false, confirmCalls: 1 },
+    { version: '0.7.3', shouldStart: true, confirmCalls: 0 },
   ])(
     'на $version при ответе «Отмена» запуск: $shouldStart, вызовов confirm: $confirmCalls',
     ({ version, shouldStart, confirmCalls }) => {

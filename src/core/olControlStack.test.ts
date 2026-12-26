@@ -154,9 +154,98 @@ describe('olControlStack', () => {
     const control = createControl();
     const unregister = registerOlControl(0, control);
     await flushRaf();
-    expect(document.getElementById('svp-olControlStack')).not.toBeNull();
+    const styleElement = document.getElementById('svp-olControlStack');
+    expect(styleElement).not.toBeNull();
+    expect(styleElement?.textContent).toContain('pointer-events: auto;');
+    expect(styleElement?.textContent).toContain('right: 0.5em;');
+    expect(styleElement?.textContent).not.toContain('left: 0.5em;');
 
     unregister();
     expect(document.getElementById('svp-olControlStack')).toBeNull();
+  });
+
+  function createOlOverlayPicker(mapRoot: HTMLElement): {
+    viewport: HTMLDivElement;
+    stopEventContainer: HTMLDivElement;
+    picker: HTMLDivElement;
+  } {
+    const viewport = document.createElement('div');
+    viewport.className = 'ol-viewport';
+    const stopEventContainer = document.createElement('div');
+    stopEventContainer.className = 'ol-overlaycontainer-stopevent';
+    stopEventContainer.style.pointerEvents = 'none';
+    const picker = document.createElement('div');
+    picker.className = 'region-picker ol-unselectable ol-control';
+    stopEventContainer.appendChild(picker);
+    viewport.appendChild(stopEventContainer);
+    mapRoot.appendChild(viewport);
+    return { viewport, stopEventContainer, picker };
+  }
+
+  test('монтирует элемент внутрь #map > .ol-viewport > .ol-overlaycontainer-stopevent при появлении RegionsCounterControl', async () => {
+    const mapRoot = document.createElement('div');
+    mapRoot.id = 'map';
+    document.body.appendChild(mapRoot);
+
+    const control = createControl();
+    registerOlControl(0, control);
+    expect(control.isConnected).toBe(false);
+
+    const { stopEventContainer, picker } = createOlOverlayPicker(mapRoot);
+    await flushRaf();
+
+    expect(control.parentElement).toBe(stopEventContainer);
+    expect(picker.nextElementSibling).toBe(control);
+    expect(control.style.getPropertyValue(STACK_INDEX_PROPERTY)).toBe('1');
+  });
+
+  test('пересоздание .ol-viewport внутри #map переносит весь стек в новый .ol-overlaycontainer-stopevent по priority', async () => {
+    const mapRoot = document.createElement('div');
+    mapRoot.id = 'map';
+    document.body.appendChild(mapRoot);
+    const first = createOlOverlayPicker(mapRoot);
+
+    const a = createControl();
+    const b = createControl();
+    registerOlControl(1, b);
+    registerOlControl(0, a);
+    await flushRaf();
+    expect(first.picker.nextElementSibling).toBe(a);
+    expect(a.nextElementSibling).toBe(b);
+
+    first.viewport.remove();
+    await flushRaf();
+    expect(a.isConnected).toBe(false);
+    expect(b.isConnected).toBe(false);
+
+    const second = createOlOverlayPicker(mapRoot);
+    await flushRaf();
+
+    expect(a.parentElement).toBe(second.stopEventContainer);
+    expect(b.parentElement).toBe(second.stopEventContainer);
+    expect(second.picker.nextElementSibling).toBe(a);
+    expect(a.nextElementSibling).toBe(b);
+  });
+
+  test('мутации внутри попапов вне #map не переставляют элементы стека в .ol-overlaycontainer-stopevent', async () => {
+    const mapRoot = document.createElement('div');
+    mapRoot.id = 'map';
+    const infoPopup = document.createElement('div');
+    infoPopup.className = 'info popup';
+    document.body.append(mapRoot, infoPopup);
+    const { stopEventContainer, picker } = createOlOverlayPicker(mapRoot);
+
+    const control = createControl();
+    registerOlControl(0, control);
+    await flushRaf();
+
+    const insertBeforeSpy = jest.spyOn(stopEventContainer, 'insertBefore');
+    infoPopup.appendChild(document.createElement('span'));
+    await flushRaf();
+    await flushRaf();
+
+    expect(insertBeforeSpy).not.toHaveBeenCalled();
+    expect(picker.nextElementSibling).toBe(control);
+    insertBeforeSpy.mockRestore();
   });
 });

@@ -1033,12 +1033,11 @@ function createToolbar(): HTMLDivElement {
 }
 
 function createControlElement(): HTMLDivElement {
-  // Структура повторяет .region-picker (div.ol-unselectable.ol-control > button),
-  // чтобы наследовать игровые стили OL-кнопок. Класс region-picker НЕ
-  // навешиваем: игра через jQuery делегирует на все .region-picker свой
-  // toggle регионов, наш control не должен туда попасть. Позиционирование
-  // делает CSS через top/left/transform (см. styles.css), как у нативных
-  // OL-controls — без JS-вычислений.
+  /*
+   * Структура `div.ol-unselectable.ol-control > button` наследует стили кнопок карты.
+   * Класс `region-picker` не добавляем, чтобы кнопку не захватывали игровой стиль
+   * `.region-picker` и поиск опорного контрола в `olControlStack`.
+   */
   const element = document.createElement('div');
   element.className = 'svp-draw-tools-control ol-unselectable ol-control';
 
@@ -1073,11 +1072,7 @@ function unmountOlControl(): void {
 
 function applyToolbarPositionClass(): void {
   if (!toolbar) return;
-  // enhancedMainScreen помечает `.topleft-container` классом `svp-compact`
-  // (см. `enhancedMainScreen.ts: container.classList.add('svp-compact')`),
-  // что компактирует self-info и сдвигает занятые верхние пиксели. Тулбар
-  // переезжает на `top: 122px; left: 3px`, чтобы не попадать под компактный
-  // блок и встать под region-picker по левой кромке.
+  // При активном enhancedMainScreen шапка компактнее, и на узких экранах тулбар можно поднять выше.
   const compact = document.querySelector('.topleft-container.svp-compact');
   toolbar.classList.toggle('svp-draw-tools-toolbar-compact-position', compact !== null);
 }

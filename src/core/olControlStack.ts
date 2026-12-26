@@ -4,27 +4,19 @@ const STACK_CSS_ID = 'olControlStack';
 const STACK_ITEM_CLASS = 'svp-ol-stack-item';
 const STACK_INDEX_PROPERTY = '--svp-ol-stack-index';
 const REGION_PICKER_SELECTOR = '.region-picker.ol-unselectable.ol-control';
+const MAP_ROOT_ID = 'map';
 
-/**
- * Общий CSS для всех элементов стека под `.region-picker`. Каждый элемент
- * абсолютно позиционируется тем же `top: 50%; left: 0.5em` что и picker,
- * вертикальное смещение задаётся через `var(--svp-ol-stack-index)` (1, 2,
- * 3...), который helper выставляет на инлайновый style элемента при
- * пересортировке. Между picker'ом и каждой следующей кнопкой - зазор 1px:
- * без него кнопки сливаются вплотную в одну сплошную колонку и их границы
- * не различимы.
- *
- * Media-queries дублируют игровой `.region-picker button` (см. game style
- * 0.6.1.css) - размер шрифта кнопки увеличивается на узких viewport'ах.
- * SVG масштабируется от font-size кнопки. Стили button (background, border,
- * размер) намеренно не задаём - наследуются от ol.css `.ol-control button`,
- * чтобы все кнопки стека выглядели как нативный picker.
+/*
+ * Класс `.region-picker` вешать нельзя (игра слушает клики по нему), поэтому
+ * позиция и `@media`-размеры кнопки повторены отдельно, а `pointer-events: auto`
+ * перекрывает inline `pointer-events: none` родительского `.ol-overlaycontainer-stopevent`.
  */
 const STACK_CSS = `
 .${STACK_ITEM_CLASS} {
   position: absolute;
+  pointer-events: auto;
   top: 50%;
-  left: 0.5em;
+  right: 0.5em;
   transform: translateY(calc(100% + (100% + 1px) * var(${STACK_INDEX_PROPERTY}, 1)));
 }
 @media (max-width: 425px) {
@@ -63,11 +55,7 @@ function arrange(): void {
     const item = sorted[i];
     item.element.classList.add(STACK_ITEM_CLASS);
     item.element.style.setProperty(STACK_INDEX_PROPERTY, String(i + 1));
-    // Защита от infinite loop: previous.after(item.element) на "no-op"
-    // перемещении (element уже на месте) всё равно генерит childList-мутацию
-    // body, наш же MutationObserver её ловит и снова дёргает arrange. Браузер
-    // бесконечно перерасставляет элементы. Перемещаем только если позиция
-    // фактически изменилась.
+    // Повторный вызов after на уже стоящем следом узле создаёт childList-мутацию и зацикливает observer.
     if (previous.nextSibling !== item.element) {
       previous.after(item.element);
     }
@@ -86,37 +74,30 @@ function schedule(): void {
 function ensureObserver(): void {
   if (mutationObserver) return;
   injectStyles(STACK_CSS, STACK_CSS_ID);
-  // childList: true без subtree - наблюдаем за прямыми детьми body
-  // (region-picker - прямой ребёнок body; см. refs/game/dom/body.html).
-  // Без subtree callback не дёргается на каждую DOM-мутацию игры
-  // (попапы, инвентарь, ввод) - только на пересоздание самого picker'а
-  // или наших siblings.
   mutationObserver = new MutationObserver(() => {
     schedule();
   });
+  /*
+   * Не ставим `subtree: true` на `document.body`: мутации попапов и инвентаря идут вне `#map`
+   * сотнями за действие. `#map` присутствует в статическом HTML игры до `DOMContentLoaded`,
+   * поэтому подписка на поддерево `#map` и прямых детей `body` покрывает и живую игру, и тесты.
+   */
   mutationObserver.observe(document.body, { childList: true });
+  const mapRoot = document.getElementById(MAP_ROOT_ID);
+  if (mapRoot) {
+    mutationObserver.observe(mapRoot, { childList: true, subtree: true });
+  }
 }
 
 /**
- * Регистрирует элемент в стеке под `.region-picker`. Помещается после picker'а
- * в порядке возрастания priority (меньше priority - ближе к picker). Если
- * picker ещё не в DOM, элемент попадёт на место при появлении picker'а через
- * MutationObserver. Возвращает unregister, который убирает элемент из DOM и
- * перенумеровывает оставшиеся.
- *
- * Применять единственный класс STACK_ITEM_CLASS и custom property
- * `--svp-ol-stack-index` для расположения. Модуль ставит свои стили
- * (background-color, border, icon-стили) на собственных классах поверх; общий
- * каскад (`.svp-ol-stack-item` -> position/top/left/transform; на mobile -
- * font-size кнопки 1.5em; SVG-иконка - 1em) приходит из helper'а.
+ * Регистрирует элемент в стеке контролов карты под `.region-picker` в порядке
+ * возрастания `priority`. Возвращает функцию снятия элемента и перенумерации стека.
  */
 export function registerOlControl(priority: number, element: HTMLElement): () => void {
   ensureObserver();
   const item: IRegisteredItem = { priority, element };
   registry.push(item);
-  // Синхронная вставка при наличии picker - чтобы вызывающий код мог сразу
-  // обратиться к element.isConnected без ожидания rAF. Последующие
-  // перерасстановки от MutationObserver идут через rAF-debounce.
+  // Синхронная первичная вставка позволяет вызывающему коду сразу проверить element.isConnected.
   arrange();
   return () => {
     const index = registry.indexOf(item);

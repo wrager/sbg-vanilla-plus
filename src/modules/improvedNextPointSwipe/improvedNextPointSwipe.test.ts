@@ -1,3 +1,7 @@
+import {
+  resetInteractionRangeMetersForTest,
+  setInteractionRangeMeters,
+} from '../../core/gameConstants';
 import { improvedNextPointSwipe, navigateToNextPointForTest } from './improvedNextPointSwipe';
 import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
 
@@ -175,6 +179,7 @@ describe('improvedNextPointSwipe behaviour', () => {
 
   afterEach(async () => {
     await improvedNextPointSwipe.disable();
+    resetInteractionRangeMetersForTest();
     resetHammerMock();
     delete window.showInfo;
     document.body.innerHTML = '';
@@ -296,9 +301,39 @@ describe('improvedNextPointSwipe behaviour', () => {
 
     popup.dataset.guid = 'p2';
     emit.call({}, 'swipeleft', { target: popup });
-    // p1 и p2 visited, в radius (45) только они - цикл, p1 уже current... wait
-    // Наш cycle clear-ит и оставляет p2 (current). После сброса p1 возвращается.
+    // p1 и p2 visited, в текущем радиусе только они - цикл сбрасывает visited, оставляя p2, и возвращает p1.
     expect(showInfoMock).toHaveBeenLastCalledWith('p1');
+  });
+
+  test('использует фолбэк 45 м по умолчанию и подхватывает расширенный радиус 60 м из gameConstants', async () => {
+    pointsSrc = makeSource([
+      makeFeature('p1', [10, 0]),
+      makeFeature('p55', [55, 0]),
+      makeFeature('p61', [61, 0]),
+    ]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await improvedNextPointSwipe.enable();
+
+    const emit = getOverriddenEmit();
+    emit.call({}, 'swipeleft', { target: popup });
+    expect(showInfoMock).not.toHaveBeenCalled();
+
+    setInteractionRangeMeters(60);
+    emit.call({}, 'swipeleft', { target: popup });
+    expect(showInfoMock).toHaveBeenLastCalledWith('p55');
+
+    showInfoMock.mockClear();
+    await improvedNextPointSwipe.disable();
+    pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p61', [61, 0])]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await improvedNextPointSwipe.enable();
+
+    getOverriddenEmit().call({}, 'swipeleft', { target: popup });
+    expect(showInfoMock).not.toHaveBeenCalled();
   });
 
   test('пропускает navigation если nextPointSwipeAnimation активен', async () => {

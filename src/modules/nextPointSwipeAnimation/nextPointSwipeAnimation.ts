@@ -9,12 +9,12 @@ import {
   type ISwipeDirectionHandler,
   type SwipeOutcome,
 } from '../../core/popupSwipe';
+import { getInteractionRangeMeters } from '../../core/gameConstants';
 import { findFeaturesInRange, pickNextInRange } from '../../core/nextPointPicker';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
 const MODULE_ID = 'nextPointSwipeAnimation';
 const FEATURE_MODULE_ID = 'improvedNextPointSwipe';
-const INTERACTION_RANGE = 45;
 // Длительность dismiss/return-анимации (мс). Короче дефолтных 300мс из
 // core/popupSwipe: горизонтальный свайп должен ощущаться мгновенным, а 300мс
 // маскировали бы apiQuery внутри showInfo (round-trip 100-300мс). 120мс -
@@ -86,7 +86,11 @@ function onMapSingleClick(event: IOlMapEvent): void {
     nearPointsSnapshot.clear();
     return;
   }
-  const inRange = findFeaturesInRange(playerCoords, pointsSource.getFeatures(), INTERACTION_RANGE);
+  const inRange = findFeaturesInRange(
+    playerCoords,
+    pointsSource.getFeatures(),
+    getInteractionRangeMeters(),
+  );
   const nextSnapshot = new Set<string | number>();
   for (const feature of inRange) {
     const id = feature.getId();
@@ -140,7 +144,7 @@ function decideSwipe(): SwipeOutcome {
         features: pointsSource.getFeatures(),
         currentGuid,
         visited: rangeVisited,
-        radiusMeters: INTERACTION_RANGE,
+        radiusMeters: getInteractionRangeMeters(),
       });
       if (next) {
         const nextId = next.getId();

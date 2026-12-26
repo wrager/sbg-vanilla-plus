@@ -1,4 +1,8 @@
 import {
+  resetInteractionRangeMetersForTest,
+  setInteractionRangeMeters,
+} from '../../core/gameConstants';
+import {
   nextPointSwipeAnimation,
   decideForTest,
   finalizeForTest,
@@ -248,6 +252,7 @@ describe('nextPointSwipeAnimation behaviour', () => {
 
   afterEach(async () => {
     await nextPointSwipeAnimation.disable();
+    resetInteractionRangeMetersForTest();
     delete window.showInfo;
     document.body.innerHTML = '';
   });
@@ -273,7 +278,7 @@ describe('nextPointSwipeAnimation behaviour', () => {
   test('decide возвращает dismiss без pendingNextGuid когда improvedNextPointSwipe выключен и >= 2 точек в снапшоте', async () => {
     // improvedNextPointSwipe выключен по умолчанию (mockIsModuleActive возвращает false).
     // Имитируем тап по точке - снапшот заполняется в onMapSingleClick. p1
-    // [10,10] и p2 [20,20] оба в радиусе 45м от player [0,0], попадают в
+    // [10,10] и p2 [20,20] оба в радиусе 60м от player [0,0], попадают в
     // снапшот. native handler сделает navigation сам в touchend.
     await nextPointSwipeAnimation.enable();
     fireSingleClick();
@@ -293,7 +298,7 @@ describe('nextPointSwipeAnimation behaviour', () => {
   });
 
   test('decide возвращает return когда improvedNextPointSwipe выключен и в снапшоте только 1 точка', async () => {
-    // В радиусе 45м от player [0,0] только p1 (p2 вне радиуса).
+    // В радиусе 60м от player [0,0] только p1 (p2 вне радиуса).
     pointsSrc = makeSource([makeFeature('p1', [10, 10]), makeFeature('p2', [200, 200])]);
     mockGetOlMap.mockResolvedValue(
       makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
@@ -355,7 +360,7 @@ describe('nextPointSwipeAnimation behaviour', () => {
   });
 
   test('decide возвращает return когда игрок далеко от всех точек и improvedNextPointSwipe выключен', async () => {
-    // Игрок далеко - нет точек в радиусе 45м: pickNextInRange null И native
+    // Игрок далеко - нет точек в радиусе 60м: pickNextInRange null И native
     // near_points = visible.filter(isInRange) тоже пуст. Ни мы, ни native не
     // переключат. dismiss-анимация уехала бы вхолостую - правильно return.
     playerSrc = makeSource([makeFeature('player', [10000, 10000])]);
@@ -401,10 +406,57 @@ describe('nextPointSwipeAnimation behaviour', () => {
     popup.dataset.guid = 'p2';
     decideForTest();
     finalizeForTest();
-    // p1 + p2 visited, в radius (45) только они - цикл сбрасывает visited,
+    // p1 + p2 visited, в radius (60) только они - цикл сбрасывает visited,
     // оставляя p2, и возвращает p1.
     expect(showInfoMock).toHaveBeenLastCalledWith('p1');
     mockIsModuleActive.mockImplementation(() => false);
+  });
+
+  test('учитывает фолбэк 45 м и динамический радиус 60 м (55 м -> dismiss, 61 м -> return) в обоих режимах', async () => {
+    mockIsModuleActive.mockImplementation((id: string) => id === 'improvedNextPointSwipe');
+    pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p55', [55, 0])]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await nextPointSwipeAnimation.enable();
+    expect(decideForTest()).toBe('return');
+
+    setInteractionRangeMeters(60);
+    expect(decideForTest()).toBe('dismiss');
+    finalizeForTest();
+    expect(showInfoMock).toHaveBeenCalledWith('p55');
+    await nextPointSwipeAnimation.disable();
+
+    pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p61', [61, 0])]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await nextPointSwipeAnimation.enable();
+    expect(decideForTest()).toBe('return');
+    await nextPointSwipeAnimation.disable();
+
+    mockIsModuleActive.mockImplementation(() => false);
+    pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p55', [55, 0])]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await nextPointSwipeAnimation.enable();
+    resetInteractionRangeMetersForTest();
+    fireSingleClick();
+    expect(decideForTest()).toBe('return');
+
+    setInteractionRangeMeters(60);
+    fireSingleClick();
+    expect(decideForTest()).toBe('dismiss');
+    await nextPointSwipeAnimation.disable();
+
+    pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p61', [61, 0])]);
+    mockGetOlMap.mockResolvedValue(
+      makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
+    );
+    await nextPointSwipeAnimation.enable();
+    fireSingleClick();
+    expect(decideForTest()).toBe('return');
   });
 
   test('finalize no-op без showInfo', async () => {

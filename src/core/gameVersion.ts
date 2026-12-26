@@ -1,5 +1,5 @@
 // Порядок от новой версии к старой определяет, какая версия первой указана в описании userscript.
-export const SBG_COMPATIBLE_VERSIONS: readonly string[] = ['0.7.2'];
+export const SBG_COMPATIBLE_VERSIONS: readonly string[] = ['0.7.3'];
 
 // Сервер SBG ставит заголовок `x-sbg-version` на ответы обычных игровых
 // запросов к /api/*. Игра сама берёт версию именно так: в блоке загрузки
