@@ -7,10 +7,9 @@ const REGION_PICKER_SELECTOR = '.region-picker.ol-unselectable.ol-control';
 const MAP_ROOT_ID = 'map';
 
 /*
- * Элементы стека вставляются рядом с `.region-picker` внутри `.ol-overlaycontainer-stopevent`,
- * у которого задан inline `pointer-events: none`, поэтому нужен явный `pointer-events: auto`.
- * Позиция `top: 50%; right: 0.5em` и `@media`-правила повторяют игровой `.region-picker`,
- * а индекс смещения вниз задаётся через `--svp-ol-stack-index` с зазором 1px между кнопками.
+ * Класс `.region-picker` вешать нельзя (игра слушает клики по нему), поэтому
+ * позиция и `@media`-размеры кнопки повторены отдельно, а `pointer-events: auto`
+ * перекрывает inline `pointer-events: none` родительского `.ol-overlaycontainer-stopevent`.
  */
 const STACK_CSS = `
 .${STACK_ITEM_CLASS} {
@@ -18,7 +17,6 @@ const STACK_CSS = `
   pointer-events: auto;
   top: 50%;
   right: 0.5em;
-  left: auto;
   transform: translateY(calc(100% + (100% + 1px) * var(${STACK_INDEX_PROPERTY}, 1)));
 }
 @media (max-width: 425px) {
@@ -46,71 +44,23 @@ interface IRegisteredItem {
 
 const registry: IRegisteredItem[] = [];
 let mutationObserver: MutationObserver | null = null;
-let observedBody: HTMLElement | null = null;
-let observedMapRoot: HTMLElement | null = null;
-let observedExternalParent: HTMLElement | null = null;
 let rafId: number | null = null;
-
-function clearObservedTargetsCache(): void {
-  observedBody = null;
-  observedMapRoot = null;
-  observedExternalParent = null;
-}
-
-function syncObservedTargets(picker: HTMLElement | null): void {
-  if (!mutationObserver) return;
-  const body = document.body;
-  const mapRoot = document.getElementById(MAP_ROOT_ID);
-  const pickerParent = picker?.parentElement ?? null;
-  const externalParent =
-    pickerParent !== null && pickerParent !== body && !mapRoot?.contains(pickerParent)
-      ? pickerParent
-      : null;
-
-  if (
-    observedBody === body &&
-    observedMapRoot === mapRoot &&
-    observedExternalParent === externalParent
-  ) {
-    return;
-  }
-
-  /*
-   * Не ставим `subtree: true` на `document.body`: мутации попапов и инвентаря идут вне `#map`
-   * сотнями за действие. Наблюдение за прямыми детьми `body` и поддеревом `#map` ловит
-   * появление и пересоздание `RegionsCounterControl` в `.ol-overlaycontainer-stopevent`.
-   */
-  mutationObserver.disconnect();
-  mutationObserver.observe(body, { childList: true });
-  if (mapRoot) {
-    mutationObserver.observe(mapRoot, { childList: true, subtree: true });
-  }
-  if (externalParent) {
-    mutationObserver.observe(externalParent, { childList: true });
-  }
-
-  observedBody = body;
-  observedMapRoot = mapRoot;
-  observedExternalParent = externalParent;
-}
 
 function arrange(): void {
   const picker = document.querySelector<HTMLElement>(REGION_PICKER_SELECTOR);
-  if (picker) {
-    const sorted = [...registry].sort((a, b) => a.priority - b.priority);
-    let previous: Element = picker;
-    for (let i = 0; i < sorted.length; i++) {
-      const item = sorted[i];
-      item.element.classList.add(STACK_ITEM_CLASS);
-      item.element.style.setProperty(STACK_INDEX_PROPERTY, String(i + 1));
-      // Повторный вызов after на уже стоящем следом узле создаёт childList-мутацию и зацикливает observer.
-      if (previous.nextSibling !== item.element) {
-        previous.after(item.element);
-      }
-      previous = item.element;
+  if (!picker) return;
+  const sorted = [...registry].sort((a, b) => a.priority - b.priority);
+  let previous: Element = picker;
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+    item.element.classList.add(STACK_ITEM_CLASS);
+    item.element.style.setProperty(STACK_INDEX_PROPERTY, String(i + 1));
+    // Повторный вызов after на уже стоящем следом узле создаёт childList-мутацию и зацикливает observer.
+    if (previous.nextSibling !== item.element) {
+      previous.after(item.element);
     }
+    previous = item.element;
   }
-  syncObservedTargets(picker);
 }
 
 function schedule(): void {
@@ -127,6 +77,16 @@ function ensureObserver(): void {
   mutationObserver = new MutationObserver(() => {
     schedule();
   });
+  /*
+   * Не ставим `subtree: true` на `document.body`: мутации попапов и инвентаря идут вне `#map`
+   * сотнями за действие. `#map` присутствует в статическом HTML игры до `DOMContentLoaded`,
+   * поэтому подписка на поддерево `#map` и прямых детей `body` покрывает и живую игру, и тесты.
+   */
+  mutationObserver.observe(document.body, { childList: true });
+  const mapRoot = document.getElementById(MAP_ROOT_ID);
+  if (mapRoot) {
+    mutationObserver.observe(mapRoot, { childList: true, subtree: true });
+  }
 }
 
 /**
@@ -149,7 +109,6 @@ export function registerOlControl(priority: number, element: HTMLElement): () =>
     if (registry.length === 0) {
       mutationObserver?.disconnect();
       mutationObserver = null;
-      clearObservedTargetsCache();
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -171,7 +130,6 @@ export function resetOlControlStackForTest(): void {
   registry.length = 0;
   mutationObserver?.disconnect();
   mutationObserver = null;
-  clearObservedTargetsCache();
   if (rafId !== null) {
     cancelAnimationFrame(rafId);
     rafId = null;

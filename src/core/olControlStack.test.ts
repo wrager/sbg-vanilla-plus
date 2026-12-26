@@ -158,7 +158,6 @@ describe('olControlStack', () => {
     expect(styleElement).not.toBeNull();
     expect(styleElement?.textContent).toContain('pointer-events: auto;');
     expect(styleElement?.textContent).toContain('right: 0.5em;');
-    expect(styleElement?.textContent).toContain('left: auto;');
     expect(styleElement?.textContent).not.toContain('left: 0.5em;');
 
     unregister();
@@ -198,23 +197,6 @@ describe('olControlStack', () => {
     expect(control.parentElement).toBe(stopEventContainer);
     expect(picker.nextElementSibling).toBe(control);
     expect(control.style.getPropertyValue(STACK_INDEX_PROPERTY)).toBe('1');
-  });
-
-  test('подхватывает появление самого #map после registerOlControl и последующее монтирование picker внутри него', async () => {
-    const control = createControl();
-    registerOlControl(0, control);
-    await flushRaf();
-
-    const mapRoot = document.createElement('div');
-    mapRoot.id = 'map';
-    document.body.appendChild(mapRoot);
-    await flushRaf();
-
-    const { stopEventContainer, picker } = createOlOverlayPicker(mapRoot);
-    await flushRaf();
-
-    expect(control.parentElement).toBe(stopEventContainer);
-    expect(picker.nextElementSibling).toBe(control);
   });
 
   test('пересоздание .ol-viewport внутри #map переносит весь стек в новый .ol-overlaycontainer-stopevent по priority', async () => {
