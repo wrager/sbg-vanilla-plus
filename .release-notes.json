@@ -1,10 +1,10 @@
 {
   "schema": 2,
   "repository": "wrager/sbg-vanilla-plus",
-  "pullRequest": 81,
-  "sourceHeadSha": "761c00a984f14a89862ff7c04859c7ba030fac63",
-  "baseSha": "9031b49e1a4f22304c42e7fd5f91589a7f995b72",
-  "version": "0.15.3",
-  "notesSha256": "2a95bbc352d11625908b5683453ada7a6a149bdcd79d3a4479fbce8ff142a502",
-  "contentSha256": "6f86c289ae258a9cc85ec3d537773f8b4bebcd5be8d4eee8cd7b9a63ba0c0009"
+  "pullRequest": 89,
+  "sourceHeadSha": "cc9ae65ad44725037354ff195c1783bba700ebe5",
+  "baseSha": "faaf2321924d7535b830e3b2f4cb1a6247190501",
+  "version": "0.16.0",
+  "notesSha256": "a73588b4ecb9f4fd4d79491bf7071e933e67834cb2ab2d2c2e475ef056457d0c",
+  "contentSha256": "309f944d31013a7c0de04aeb8989e3695439341f4a8c6726747d2422b33062ae"
 }
