@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext, Script } from 'node:vm';
-import { INVENTORY_CACHE_KEY, isProtectionFlagSupportAvailable } from './inventoryCache';
+import {
+  INVENTORY_CACHE_KEY,
+  isProtectionFlagSupportAvailable,
+  isReferenceProtectionBlocked,
+} from './inventoryCache';
 import {
   isInventoryBroom,
   isInventoryCatalyser,
@@ -202,26 +206,33 @@ describe('liveGameAudit', () => {
   });
 
   it.each([
-    { scenario: 'unmarked key', items: [reference], strict: true },
+    { scenario: 'empty inventory', items: [] },
+    { scenario: 'unmarked key', items: [reference] },
     {
       scenario: 'known flags',
       items: [0, 1, 2, 3].map((f) => ({ ...reference, f })),
-      strict: true,
     },
-    { scenario: 'missing flag', items: [{ ...reference, f: undefined }], strict: false },
-    { scenario: 'unknown bit', items: [{ ...reference, f: 4 }], strict: false },
-    { scenario: 'invalid coordinates', items: [{ ...reference, c: [1] }], strict: true },
+    { scenario: 'missing flag', items: [{ ...reference, f: undefined }] },
+    { scenario: 'unknown bit', items: [{ ...reference, f: 4 }] },
+    { scenario: 'invalid coordinates', items: [{ ...reference, c: [1] }] },
+    { scenario: 'non-finite amount', items: [{ ...reference, a: Number.NaN }] },
     {
       scenario: 'valid and malformed keys',
       items: [reference, { ...reference, f: 'lock' }],
-      strict: false,
+    },
+    {
+      scenario: 'null entry next to a valid key',
+      items: [reference, null],
+    },
+    {
+      scenario: 'other item types without keys',
+      items: [core, { ...core, t: 2 }, { ...core, t: 4 }, { ...core, t: 6 }],
     },
     {
       scenario: 'other item types and malformed entries',
       items: [core, { ...core, t: 2 }, { ...core, t: 4 }, { ...core, t: 6 }, null],
-      strict: false,
     },
-  ])('matches the inventory parsers for $scenario', ({ items, strict }) => {
+  ])('matches the inventory parsers for $scenario', ({ items }) => {
     const { report } = runAudit(items);
     const matchedInventoryItem = items.filter(isInventoryItem).length;
     expect(report).toMatchObject({
@@ -236,12 +247,74 @@ describe('liveGameAudit', () => {
           references: {
             validBasicCount: items.filter(isInventoryReference).length,
             validFullCount: items.filter(isInventoryReferenceFull).length,
-            protectionSupportCurrent: isProtectionFlagSupportAvailable(items),
-            protectionSupportStrictRawWhitelist: strict,
+            protectionFlagSupportAvailable: isProtectionFlagSupportAvailable(items),
+            referenceProtectionBlocked: isReferenceProtectionBlocked(items),
           },
         },
       },
     });
+  });
+
+  it('handles built-in prototype property names without mutating page prototypes', () => {
+    const rawInventoryJson =
+      '[{"t":6,"toString":1,"constructor":true,"valueOf":null,"hasOwnProperty":"secret","__proto__":"proto-val"}]';
+    const rawSettingsJson = '{"lang":"ru","toString":"dark","__proto__":{"polluted":true}}';
+
+    const context = createContext({
+      window: {},
+      document,
+      location: {
+        href: `${location.origin}/app/`,
+        origin: location.origin,
+        hash: '',
+      },
+      URL,
+      performance: { getEntriesByType: () => [] },
+      sessionStorage: { getItem: () => null },
+      localStorage: {
+        getItem: (key: string) => {
+          if (key === INVENTORY_CACHE_KEY) return rawInventoryJson;
+          if (key === 'settings') return rawSettingsJson;
+          if (key === 'auth') return 'secret-token';
+          return null;
+        },
+      },
+      console: { log: jest.fn() },
+    });
+
+    const report: unknown = AUDIT.runInContext(context);
+    const serialized = JSON.parse(JSON.stringify(report)) as Record<string, unknown>;
+    expect(serialized).toMatchObject({
+      inventoryCache: {
+        status: 'ok',
+        byType: {
+          't:int:6': {
+            count: 1,
+            fieldTypes: {
+              t: { int: 1 },
+              toString: { int: 1 },
+              constructor: { boolean: 1 },
+              valueOf: { null: 1 },
+              hasOwnProperty: { string: 1 },
+              ['__proto__']: { string: 1 },
+            },
+          },
+        },
+      },
+      settings: {
+        status: 'ok',
+        fieldTypes: {
+          lang: 'string',
+          toString: 'string',
+          ['__proto__']: 'object',
+        },
+        safePreview: { lang: 'ru' },
+      },
+    });
+    expect(runInContext('Object.keys(Object.prototype).length', context)).toBe(0);
+    expect(runInContext('Object.keys(Function.prototype.toString).length', context)).toBe(0);
+    expect(runInContext('({}).polluted === undefined', context)).toBe(true);
+    expect(JSON.stringify(serialized)).not.toContain('secret');
   });
 
   it('reports unknown types and flags without reading auth or exposing private values', () => {

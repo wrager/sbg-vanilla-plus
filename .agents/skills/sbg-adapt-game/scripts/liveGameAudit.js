@@ -39,6 +39,10 @@
     return typeof value;
   }
 
+  function createDict() {
+    return Object.create(null);
+  }
+
   function incrementCounter(counter, key) {
     counter[key] = (counter[key] ?? 0) + 1;
   }
@@ -69,7 +73,8 @@
       typeof value.g !== 'string' ||
       value.t !== ITEM_TYPE_REFERENCE ||
       typeof value.l !== 'string' ||
-      typeof value.a !== 'number'
+      typeof value.a !== 'number' ||
+      !Number.isFinite(value.a)
     ) {
       return false;
     }
@@ -77,6 +82,25 @@
       return false;
     }
     return true;
+  }
+
+  function isKnownReferenceProtectionFlag(value) {
+    return value === null || KNOWN_REFERENCE_FLAGS.has(value);
+  }
+
+  function inspectReferenceProtection(items) {
+    let hasReferences = false;
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.t !== 'number' || !Number.isFinite(item.t)) {
+        return 'blocked';
+      }
+      if (item.t !== ITEM_TYPE_REFERENCE) continue;
+      if (!isInventoryReference(item) || !isKnownReferenceProtectionFlag(item.f)) {
+        return 'blocked';
+      }
+      hasReferences = true;
+    }
+    return hasReferences ? 'supported' : 'empty';
   }
 
   function isInventoryReferenceFull(value) {
@@ -146,9 +170,9 @@
       return { status: 'not-array', actualType: describeValueType(parsed) };
     }
 
-    const byType = {};
-    const unmatchedByType = {};
-    const flagDistribution = {};
+    const byType = createDict();
+    const unmatchedByType = createDict();
+    const flagDistribution = createDict();
     let matchedInventoryItem = 0;
     let rawCores = 0;
     let validCores = 0;
@@ -159,7 +183,6 @@
     let rawReferences = 0;
     let validReferencesBasic = 0;
     let validReferencesFull = 0;
-    let strictWhitelistAllRefsOk = true;
 
     for (const entry of parsed) {
       const typeKey =
@@ -170,14 +193,14 @@
           : `non-record:${describeValueType(entry)}`;
 
       if (!byType[typeKey]) {
-        byType[typeKey] = { count: 0, fieldTypes: {} };
+        byType[typeKey] = { count: 0, fieldTypes: createDict() };
       }
       byType[typeKey].count += 1;
 
       if (isRecord(entry) && !Array.isArray(entry)) {
         for (const [field, fieldValue] of Object.entries(entry)) {
           if (!byType[typeKey].fieldTypes[field]) {
-            byType[typeKey].fieldTypes[field] = {};
+            byType[typeKey].fieldTypes[field] = createDict();
           }
           incrementCounter(byType[typeKey].fieldTypes[field], describeValueType(fieldValue));
         }
@@ -201,20 +224,12 @@
       } else if (isRecord(entry) && entry.t === ITEM_TYPE_REFERENCE) {
         rawReferences += 1;
         incrementCounter(flagDistribution, describeReferenceFlag(entry.f));
-        const basicValid = isInventoryReference(entry);
-        if (basicValid) validReferencesBasic += 1;
+        if (isInventoryReference(entry)) validReferencesBasic += 1;
         if (isInventoryReferenceFull(entry)) validReferencesFull += 1;
-        const flagWhitelisted = entry.f === null || KNOWN_REFERENCE_FLAGS.has(entry.f);
-        if (!basicValid || !flagWhitelisted) {
-          strictWhitelistAllRefsOk = false;
-        }
       }
     }
 
-    const validRefEntries = parsed.filter(isInventoryReference);
-    const protectionSupportCurrent =
-      validRefEntries.length > 0 && validRefEntries.every((item) => item.f !== undefined);
-    const protectionSupportStrictRawWhitelist = rawReferences > 0 && strictWhitelistAllRefsOk;
+    const protectionState = inspectReferenceProtection(parsed);
 
     return {
       status: 'ok',
@@ -246,8 +261,8 @@
           rejectedBasicCount: rawReferences - validReferencesBasic,
           rejectedFullCount: rawReferences - validReferencesFull,
           flagDistribution,
-          protectionSupportCurrent,
-          protectionSupportStrictRawWhitelist,
+          protectionFlagSupportAvailable: protectionState === 'supported',
+          referenceProtectionBlocked: protectionState === 'blocked',
         },
       },
     };
@@ -269,16 +284,16 @@
       return { status: 'not-object', actualType: describeValueType(parsed) };
     }
 
-    const fieldTypes = {};
+    const fieldTypes = createDict();
     for (const [field, fieldValue] of Object.entries(parsed)) {
       fieldTypes[field] = describeValueType(fieldValue);
     }
 
     const result = { status: 'ok', fieldTypes };
     if (safePreviewKeys && safePreviewKeys.length > 0) {
-      const safePreview = {};
+      const safePreview = createDict();
       for (const key of safePreviewKeys) {
-        if (!(key in parsed)) continue;
+        if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue;
         const value = parsed[key];
         if (typeof value === 'boolean' || typeof value === 'number') {
           safePreview[key] = value;
