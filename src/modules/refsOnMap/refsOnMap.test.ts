@@ -938,7 +938,7 @@ describe('refsOnMap viewer', () => {
     expect(regionPicker.classList.contains('active')).toBe(true);
   });
 
-  test('styles.css скрывает контролы карты и панель drawTools при открытом viewer, оставляя .ol-zoom видимым', () => {
+  test('styles.css скрывает контролы карты и панель drawTools при открытом viewer, поднимая .ol-zoom в правый верхний угол', () => {
     const style = document.createElement('style');
     style.textContent = readFileSync(join(__dirname, 'styles.css'), 'utf8');
     document.head.appendChild(style);
@@ -946,9 +946,10 @@ describe('refsOnMap viewer', () => {
       const sheet = style.sheet;
       if (!sheet) throw new Error('styles.css не разобрался в CSSOM');
       const isStyleRule = (rule: CSSRule): rule is CSSStyleRule => 'selectorText' in rule;
-      const hiddenRules = Array.from(sheet.cssRules)
-        .filter(isStyleRule)
-        .filter((rule) => rule.style.getPropertyValue('display') === 'none');
+      const styleRules = Array.from(sheet.cssRules).filter(isStyleRule);
+      const hiddenRules = styleRules.filter(
+        (rule) => rule.style.getPropertyValue('display') === 'none',
+      );
 
       document.body.classList.add('svp-refs-on-map-viewer-open');
       for (const className of [
@@ -971,6 +972,17 @@ describe('refsOnMap viewer', () => {
       document.body.appendChild(zoomControl);
       const isZoomHidden = hiddenRules.some((rule) => zoomControl.matches(rule.selectorText));
       expect(isZoomHidden).toBe(false);
+
+      const zoomRule = styleRules.find(
+        (rule) =>
+          rule.selectorText.includes('svp-refs-on-map-viewer-open') &&
+          zoomControl.matches(rule.selectorText),
+      );
+      expect(zoomRule).toBeDefined();
+      expect(zoomRule?.style.getPropertyValue('top')).toBe('0.5em');
+      expect(zoomRule?.style.getPropertyValue('right')).toBe('0.5em');
+      expect(zoomRule?.style.getPropertyValue('left')).toBe('auto');
+      expect(zoomRule?.style.getPropertyValue('transform')).toBe('none');
     } finally {
       document.body.classList.remove('svp-refs-on-map-viewer-open');
       style.remove();

@@ -22,6 +22,18 @@ body.svp-refs-on-map-viewer-open .svp-draw-tools-toolbar {
   display: none;
 }
 
+/*
+ * В SBG 0.7.3+ игровой `.ol-zoom` стоит справа по центру высоты и на низких экранах
+ * пересекается с `.svp-refs-on-map-bottom-stack`; в режиме просмотра верхняя панель
+ * скрыта, поэтому поднимаем кнопки масштаба в свободный правый верхний угол.
+ */
+body.svp-refs-on-map-viewer-open .ol-zoom {
+  top: 0.5em;
+  right: 0.5em;
+  left: auto;
+  transform: none;
+}
+
 .svp-refs-on-map-close {
   position: fixed;
   bottom: 8px;
