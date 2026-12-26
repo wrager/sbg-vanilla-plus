@@ -1,5 +1,11 @@
 import {
+  DEFAULT_INTERACTION_RANGE_METERS,
+  getInteractionRangeMeters,
+  resetInteractionRangeMetersForTest,
+} from './gameConstants';
+import {
   isGameScript,
+  extractInteractionRangeMeters,
   applyPatches,
   EXPECTED_PATCHES_COUNT,
   installGameScriptPatcher,
@@ -67,18 +73,37 @@ describe('applyPatches', () => {
   });
 });
 
+describe('extractInteractionRangeMeters', () => {
+  test('extracts RANGE from formatted and compact declarations', () => {
+    expect(extractInteractionRangeMeters('  const RANGE = 60\n  const LINES_LIMIT_OUT = 50')).toBe(
+      60,
+    );
+    expect(extractInteractionRangeMeters('const RANGE=45;')).toBe(45);
+  });
+
+  test('returns null when RANGE declaration is missing or non-positive', () => {
+    expect(extractInteractionRangeMeters('const OTHER_RANGE = 60;')).toBeNull();
+    expect(extractInteractionRangeMeters('const RANGE = 0;')).toBeNull();
+  });
+});
+
 // ── installGameScriptPatcher ─────────────────────────────────────────────────
 
 describe('installGameScriptPatcher', () => {
   let originalAppend: Element['append'];
+  let originalFetch: typeof globalThis.fetch;
 
   beforeEach(() => {
     originalAppend = Element.prototype.append;
+    originalFetch = globalThis.fetch;
+    resetInteractionRangeMetersForTest();
   });
 
   afterEach(() => {
     // Восстановить оригинальный append на случай если тест не сработал
     Element.prototype.append = originalAppend;
+    globalThis.fetch = originalFetch;
+    resetInteractionRangeMetersForTest();
   });
 
   test('overrides Element.prototype.append', () => {
@@ -113,5 +138,46 @@ describe('installGameScriptPatcher', () => {
     // Cleanup
     div.remove();
     Element.prototype.append = originalAppend;
+  });
+
+  test('updates interaction range from fetched game script and keeps fallback on fetch error', async () => {
+    globalThis.fetch = jest.fn().mockResolvedValue({
+      text: () => Promise.resolve('const RANGE = 60;\nclass Bitfield {}'),
+    });
+    installGameScriptPatcher();
+
+    const script = document.createElement('script');
+    script.type = 'module';
+    script.setAttribute('src', 'script@0.7.3.test.js');
+    document.head.append(script);
+
+    for (let i = 0; i < 5; i++) {
+      await Promise.resolve();
+    }
+
+    expect(getInteractionRangeMeters()).toBe(60);
+    const injected = Array.from(document.head.querySelectorAll('script')).find((element) =>
+      element.textContent.includes('window.showInfo = showInfo'),
+    );
+    expect(injected).toBeDefined();
+    injected?.remove();
+
+    resetInteractionRangeMetersForTest();
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    globalThis.fetch = jest.fn().mockRejectedValue(new Error('network error'));
+    installGameScriptPatcher();
+
+    const failingScript = document.createElement('script');
+    failingScript.type = 'module';
+    failingScript.setAttribute('src', 'script@0.7.3.fail.js');
+    document.head.append(failingScript);
+
+    for (let i = 0; i < 5; i++) {
+      await Promise.resolve();
+    }
+
+    expect(getInteractionRangeMeters()).toBe(DEFAULT_INTERACTION_RANGE_METERS);
+    document.head.querySelector('script[src="script@0.7.3.fail.js"]')?.remove();
+    consoleError.mockRestore();
   });
 });

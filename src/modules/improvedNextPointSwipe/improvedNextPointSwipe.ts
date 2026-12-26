@@ -2,7 +2,7 @@ import type { IFeatureModule } from '../../core/moduleRegistry';
 import { isModuleActive } from '../../core/moduleRegistry';
 import { getOlMap, findLayerByName } from '../../core/olMap';
 import type { IOlMap, IOlVectorSource } from '../../core/olMap';
-import { INTERACTION_RANGE_METERS } from '../../core/gameConstants';
+import { getInteractionRangeMeters } from '../../core/gameConstants';
 import { pickNextInRange } from '../../core/nextPointPicker';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
@@ -55,7 +55,7 @@ function navigateToNextPoint(): void {
     features: pointsSource.getFeatures(),
     currentGuid,
     visited: rangeVisited,
-    radiusMeters: INTERACTION_RANGE_METERS,
+    radiusMeters: getInteractionRangeMeters(),
   });
   if (!next) return;
   const nextId = next.getId();

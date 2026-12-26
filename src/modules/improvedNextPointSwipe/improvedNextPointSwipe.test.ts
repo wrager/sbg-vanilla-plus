@@ -1,3 +1,7 @@
+import {
+  resetInteractionRangeMetersForTest,
+  setInteractionRangeMeters,
+} from '../../core/gameConstants';
 import { improvedNextPointSwipe, navigateToNextPointForTest } from './improvedNextPointSwipe';
 import type { IOlFeature, IOlLayer, IOlMap, IOlVectorSource, IOlView } from '../../core/olMap';
 
@@ -175,6 +179,7 @@ describe('improvedNextPointSwipe behaviour', () => {
 
   afterEach(async () => {
     await improvedNextPointSwipe.disable();
+    resetInteractionRangeMetersForTest();
     resetHammerMock();
     delete window.showInfo;
     document.body.innerHTML = '';
@@ -296,11 +301,11 @@ describe('improvedNextPointSwipe behaviour', () => {
 
     popup.dataset.guid = 'p2';
     emit.call({}, 'swipeleft', { target: popup });
-    // p1 и p2 visited, в radius (60) только они - цикл сбрасывает visited, оставляя p2, и возвращает p1.
+    // p1 и p2 visited, в текущем радиусе только они - цикл сбрасывает visited, оставляя p2, и возвращает p1.
     expect(showInfoMock).toHaveBeenLastCalledWith('p1');
   });
 
-  test('переключает на точку в расширенном радиусе 60 м (55 м в радиусе, 61 м вне радиуса)', async () => {
+  test('использует фолбэк 45 м по умолчанию и подхватывает расширенный радиус 60 м из gameConstants', async () => {
     pointsSrc = makeSource([
       makeFeature('p1', [10, 0]),
       makeFeature('p55', [55, 0]),
@@ -312,6 +317,10 @@ describe('improvedNextPointSwipe behaviour', () => {
     await improvedNextPointSwipe.enable();
 
     const emit = getOverriddenEmit();
+    emit.call({}, 'swipeleft', { target: popup });
+    expect(showInfoMock).not.toHaveBeenCalled();
+
+    setInteractionRangeMeters(60);
     emit.call({}, 'swipeleft', { target: popup });
     expect(showInfoMock).toHaveBeenLastCalledWith('p55');
 

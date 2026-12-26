@@ -10,7 +10,7 @@
 
 **`improvedNextPointSwipe` активен** (нативный handler подавлен через Hammer-override):
 
-1. Наш priority (`pickNextInRange` из `core/nextPointPicker`) нашёл следующую точку в радиусе действия (60 м, `INTERACTION_RANGE_METERS` в `core/gameConstants.ts`) - dismiss, finalize вызовет `window.showInfo` после анимации.
+1. Наш priority (`pickNextInRange` из `core/nextPointPicker`) нашёл следующую точку в радиусе действия (читается из `const RANGE` скрипта игры через `getInteractionRangeMeters()` в `core/gameConstants.ts`, фолбэк 45 м) - dismiss, finalize вызовет `window.showInfo` после анимации.
 2. Не нашёл - return, фейковая анимация. Переключения не будет.
 
 **`improvedNextPointSwipe` выключен** (нативный handler жив):

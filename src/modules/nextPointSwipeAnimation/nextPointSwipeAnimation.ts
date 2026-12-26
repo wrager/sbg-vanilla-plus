@@ -9,7 +9,7 @@ import {
   type ISwipeDirectionHandler,
   type SwipeOutcome,
 } from '../../core/popupSwipe';
-import { INTERACTION_RANGE_METERS } from '../../core/gameConstants';
+import { getInteractionRangeMeters } from '../../core/gameConstants';
 import { findFeaturesInRange, pickNextInRange } from '../../core/nextPointPicker';
 import { POINT_POPUP_SELECTOR } from '../../core/pointPopup';
 
@@ -89,7 +89,7 @@ function onMapSingleClick(event: IOlMapEvent): void {
   const inRange = findFeaturesInRange(
     playerCoords,
     pointsSource.getFeatures(),
-    INTERACTION_RANGE_METERS,
+    getInteractionRangeMeters(),
   );
   const nextSnapshot = new Set<string | number>();
   for (const feature of inRange) {
@@ -144,7 +144,7 @@ function decideSwipe(): SwipeOutcome {
         features: pointsSource.getFeatures(),
         currentGuid,
         visited: rangeVisited,
-        radiusMeters: INTERACTION_RANGE_METERS,
+        radiusMeters: getInteractionRangeMeters(),
       });
       if (next) {
         const nextId = next.getId();

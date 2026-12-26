@@ -1,4 +1,8 @@
 import {
+  resetInteractionRangeMetersForTest,
+  setInteractionRangeMeters,
+} from '../../core/gameConstants';
+import {
   nextPointSwipeAnimation,
   decideForTest,
   finalizeForTest,
@@ -248,6 +252,7 @@ describe('nextPointSwipeAnimation behaviour', () => {
 
   afterEach(async () => {
     await nextPointSwipeAnimation.disable();
+    resetInteractionRangeMetersForTest();
     delete window.showInfo;
     document.body.innerHTML = '';
   });
@@ -407,13 +412,16 @@ describe('nextPointSwipeAnimation behaviour', () => {
     mockIsModuleActive.mockImplementation(() => false);
   });
 
-  test('учитывает новый радиус взаимодействия 60 м (55 м -> dismiss, 61 м -> return) в обоих режимах', async () => {
+  test('учитывает фолбэк 45 м и динамический радиус 60 м (55 м -> dismiss, 61 м -> return) в обоих режимах', async () => {
     mockIsModuleActive.mockImplementation((id: string) => id === 'improvedNextPointSwipe');
     pointsSrc = makeSource([makeFeature('p1', [10, 0]), makeFeature('p55', [55, 0])]);
     mockGetOlMap.mockResolvedValue(
       makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
     );
     await nextPointSwipeAnimation.enable();
+    expect(decideForTest()).toBe('return');
+
+    setInteractionRangeMeters(60);
     expect(decideForTest()).toBe('dismiss');
     finalizeForTest();
     expect(showInfoMock).toHaveBeenCalledWith('p55');
@@ -433,6 +441,11 @@ describe('nextPointSwipeAnimation behaviour', () => {
       makeMap([makeLayer('points', pointsSrc), makeLayer('player', playerSrc)]),
     );
     await nextPointSwipeAnimation.enable();
+    resetInteractionRangeMetersForTest();
+    fireSingleClick();
+    expect(decideForTest()).toBe('return');
+
+    setInteractionRangeMeters(60);
     fireSingleClick();
     expect(decideForTest()).toBe('dismiss');
     await nextPointSwipeAnimation.disable();
