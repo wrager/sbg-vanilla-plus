@@ -2888,7 +2888,6 @@ describe('inventoryCleanup module', () => {
 
     test('ветка own-property localStorage.setItem (Chrome/WebView) перехватывает игровой setJson, зажимает старый снимок и чисто снимается при disable', async () => {
       const store = new Map<string, string>([
-        ['auth', 'test-token'],
         [
           'inventory-cache',
           JSON.stringify([

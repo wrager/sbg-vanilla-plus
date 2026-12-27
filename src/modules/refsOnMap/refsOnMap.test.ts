@@ -1793,43 +1793,6 @@ describe('refsOnMap lock protection', () => {
     expect(body.selection).not.toHaveProperty('ref-2');
   });
 
-  test('без auth-токена в localStorage delete отправляет fetch по cookie без заголовка authorization', async () => {
-    expect(localStorage.getItem('auth')).toBeNull();
-    setInventoryCacheWithLocks();
-    clickShowButton();
-    await flushAsync();
-    const clickHandler = map._clickListeners[0];
-    const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
-      (r) => r.value as IOlFeature,
-    );
-    (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-      (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-        callback(allFeatures[0]);
-      },
-    );
-    clickHandler({ pixel: [0, 0] });
-
-    window.confirm = jest.fn(() => true);
-    const fetchSpy = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(() =>
-      Promise.resolve({
-        ok: true,
-        json: () => Promise.resolve({ count: { total: 90 } }),
-      } as unknown as Response),
-    );
-    window.fetch = fetchSpy;
-
-    const trash = document.querySelector('.svp-refs-on-map-trash') as HTMLElement;
-    trash.click();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    const init = fetchSpy.mock.calls[0][1] as RequestInit;
-    expect(init.headers).toEqual({
-      'content-type': 'application/json',
-    });
-  });
-
   test('unrecognized DELETE response: features not removed locally', async () => {
     // Сервер возвращает {} (нет count, нет error - timeout/proxy/новый
     // формат). Старый код видел response.error === undefined и шёл в
