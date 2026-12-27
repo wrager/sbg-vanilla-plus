@@ -529,7 +529,6 @@ describe('migrationUi: e2e успешная миграция в locked выст�
   let originalFetch: typeof window.fetch;
 
   beforeEach(() => {
-    localStorage.setItem('auth', 'test-token');
     mockFetch = jest.fn();
     originalFetch = window.fetch;
     Object.defineProperty(window, 'fetch', { value: mockFetch, writable: true });

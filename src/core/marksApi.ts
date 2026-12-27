@@ -28,10 +28,8 @@ interface IMarkOutcome {
   /** `result === true` означает, что флаг УСТАНОВЛЕН (поставлен) после toggle. */
   result: boolean;
   /**
-   * HTTP-статус ответа сервера. `undefined` при network exception (fetch
-   * reject) или отсутствующем auth-токене. Клиенты используют для отличения
-   * rate-limit (429) от прочих failures и применения exponential backoff
-   * перед следующим запросом.
+   * HTTP-статус ответа сервера; `undefined` при сетевом исключении (`fetch`
+   * reject). Используется для распознавания rate-limit (429) и выбора backoff.
    */
   httpStatus?: number;
 }
@@ -90,22 +88,14 @@ function applyFlagToCache(stackGuid: string, flag: MarkFlag, on: boolean): void 
 }
 
 /**
- * Отправляет один `POST /api/marks` с `{ guid, flag }`. Игровая `apiSend` —
- * IIFE-внутренняя функция, недоступна юзерскрипту: используем прямой fetch
- * с auth-токеном, как в `inventoryApi.deleteInventoryItems`.
- *
- * После успешного ответа синхронизирует `inventory-cache` локально, чтобы
- * пометка появилась без перезагрузки и сохранилась при reload.
+ * Отправляет `POST /api/marks` с `{ guid, flag }` и синхронизирует бит флага
+ * стопки в `localStorage['inventory-cache']` по ответу сервера.
  */
 export async function postMark(itemGuid: string, flag: MarkFlag): Promise<IMarkOutcome> {
-  const token = localStorage.getItem('auth');
-  if (!token) return { networkOk: false, result: false };
-
   try {
     const response = await fetch('/api/marks', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ guid: itemGuid, flag }),

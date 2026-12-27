@@ -1,13 +1,10 @@
 import { postMark } from './marksApi';
 
-const AUTH_TOKEN = 'auth-test';
-
 let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
   localStorage.clear();
-  localStorage.setItem('auth', AUTH_TOKEN);
 
   mockFetch = jest.fn();
   originalFetch = window.fetch;
@@ -45,7 +42,8 @@ function httpError(status: number): void {
 }
 
 describe('postMark', () => {
-  test('успешный ответ result=true → networkOk + result=true + httpStatus 200', async () => {
+  test('успешный ответ result=true -> networkOk + result=true + httpStatus 200', async () => {
+    expect(localStorage.getItem('auth')).toBeNull();
     mockFetch.mockResolvedValueOnce({
       ok: true,
       status: 200,
@@ -56,7 +54,6 @@ describe('postMark', () => {
     expect(mockFetch).toHaveBeenCalledWith('/api/marks', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${AUTH_TOKEN}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ guid: 's1', flag: 'favorite' }),
@@ -82,17 +79,10 @@ describe('postMark', () => {
     expect(outcome).toEqual({ networkOk: false, result: false, httpStatus: 429 });
   });
 
-  test('HTTP 500 → networkOk=false с httpStatus=500', async () => {
+  test('HTTP 500 -> networkOk=false с httpStatus=500', async () => {
     httpError(500);
     const outcome = await postMark('s1', 'favorite');
     expect(outcome).toEqual({ networkOk: false, result: false, httpStatus: 500 });
-  });
-
-  test('без auth-токена не делает запрос', async () => {
-    localStorage.removeItem('auth');
-    const outcome = await postMark('s1', 'favorite');
-    expect(outcome).toEqual({ networkOk: false, result: false });
-    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   test('ответ без поля result → result=false (default-safe)', async () => {

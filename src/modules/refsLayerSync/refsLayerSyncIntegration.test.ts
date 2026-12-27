@@ -240,7 +240,6 @@ describe('refsLayerSync integration with inventoryCleanup and xpPopups', () => {
     setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
     origFetch = window.fetch;
     localStorage.clear();
-    localStorage.setItem('auth', 'test-token');
     enabledModules.clear();
     enabledModules.add('refsLayerSync');
     enabledModules.add('inventoryCleanup');

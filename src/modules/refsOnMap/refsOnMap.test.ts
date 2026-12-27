@@ -1324,7 +1324,6 @@ describe('refsOnMap lock protection', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -1334,7 +1333,6 @@ describe('refsOnMap lock protection', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.confirm = originalConfirm;
     window.fetch = originalFetch;
@@ -1738,8 +1736,7 @@ describe('refsOnMap lock protection', () => {
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const init = fetchSpy.mock.calls[0][1] as RequestInit;
-    expect(init.headers).toMatchObject({
-      authorization: 'Bearer test-token',
+    expect(init.headers).toEqual({
       'content-type': 'application/json',
     });
     const body = JSON.parse(init.body as string) as { selection: Record<string, number> };
@@ -1794,40 +1791,6 @@ describe('refsOnMap lock protection', () => {
     const body = JSON.parse(init.body as string) as { selection: Record<string, number> };
     expect(body.selection).toHaveProperty('ref-1');
     expect(body.selection).not.toHaveProperty('ref-2');
-  });
-
-  test('без auth-токена delete не отправляет fetch', async () => {
-    localStorage.removeItem('auth');
-    setInventoryCacheWithLocks();
-    clickShowButton();
-    await flushAsync();
-    const clickHandler = map._clickListeners[0];
-    const allFeatures = (window.ol?.Feature as unknown as jest.Mock).mock.results.map(
-      (r) => r.value as IOlFeature,
-    );
-    (map.forEachFeatureAtPixel as jest.Mock).mockImplementation(
-      (_pixel: unknown, callback: (feature: IOlFeature) => void) => {
-        callback(allFeatures[0]);
-      },
-    );
-    clickHandler({ pixel: [0, 0] });
-
-    window.confirm = jest.fn(() => true);
-    const fetchSpy = jest.fn();
-    window.fetch = fetchSpy;
-    const errorSpy = jest.spyOn(console, 'error').mockImplementation();
-
-    const trash = document.querySelector('.svp-refs-on-map-trash') as HTMLElement;
-    trash.click();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith(
-      expect.stringContaining('refsOnMap'),
-      expect.stringContaining('Auth token'),
-    );
-    errorSpy.mockRestore();
   });
 
   test('unrecognized DELETE response: features not removed locally', async () => {
@@ -2418,7 +2381,6 @@ describe('refsOnMap own-team protection', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     setPlayerTeam(1);
     await refsOnMap.enable();
   });
@@ -2429,7 +2391,6 @@ describe('refsOnMap own-team protection', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.confirm = originalConfirm;
     window.fetch = originalFetch;
@@ -2909,7 +2870,6 @@ describe('refsOnMap /inview team load', () => {
       } as unknown as Response),
     );
     window.fetch = fetchSpy;
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -2919,7 +2879,6 @@ describe('refsOnMap /inview team load', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -3202,7 +3161,6 @@ describe('refsOnMap visible-only active pull', () => {
       } as unknown as Response),
     );
     window.fetch = teamFetchSpy;
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -3212,7 +3170,6 @@ describe('refsOnMap visible-only active pull', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -3519,7 +3476,6 @@ describe('refsOnMap mode radio visibility', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -3529,7 +3485,6 @@ describe('refsOnMap mode radio visibility', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -3655,7 +3610,6 @@ describe('refsOnMap cancel button', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -3664,7 +3618,6 @@ describe('refsOnMap cancel button', () => {
     uninstallInviewFetchHookForTest();
     delete window.ol;
     localStorage.removeItem('inventory-cache');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -3780,7 +3733,6 @@ describe('refsOnMap ownTeamMode persistence', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -3790,7 +3742,6 @@ describe('refsOnMap ownTeamMode persistence', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -3974,7 +3925,6 @@ describe('refsOnMap progress + interaction lock', () => {
       } as unknown as Response),
     );
     window.fetch = fetchSpy;
-    localStorage.setItem('auth', 'test-token');
     await refsOnMap.enable();
   });
 
@@ -3984,7 +3934,6 @@ describe('refsOnMap progress + interaction lock', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -4258,7 +4207,6 @@ describe('refsOnMap selection breakdown UI', () => {
         json: () => Promise.resolve({}),
       } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     mockGetPlayerTeam.mockReturnValue(1);
     await refsOnMap.enable();
   });
@@ -4269,7 +4217,6 @@ describe('refsOnMap selection breakdown UI', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -4787,7 +4734,6 @@ describe('refsOnMap critical safety: protected NEVER in DELETE payload', () => {
     });
     window.fetch = fetchSpy;
     window.confirm = jest.fn(() => true);
-    localStorage.setItem('auth', 'test-token');
     mockGetPlayerTeam.mockReturnValue(1);
     await refsOnMap.enable();
   });
@@ -4798,7 +4744,6 @@ describe('refsOnMap critical safety: protected NEVER in DELETE payload', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.confirm = originalConfirm;
     window.fetch = originalFetch;
@@ -5130,7 +5075,6 @@ describe('refsOnMap critical safety: mode=keepOne leaves >=1 key per point', () 
       } as unknown as Response),
     );
     window.fetch = fetchSpy;
-    localStorage.setItem('auth', 'test-token');
     window.confirm = jest.fn(() => true);
     // Глобальный beforeEach ставит mode=delete. Блок весь про keepOne -
     // переопределяем. playerTeam=2 совпадает с team точек в этих тестах
@@ -5147,7 +5091,6 @@ describe('refsOnMap critical safety: mode=keepOne leaves >=1 key per point', () 
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     document.body.innerHTML = '';
     window.fetch = originalFetch;
   });
@@ -5623,7 +5566,6 @@ describe('refsOnMap Item 6 style function', () => {
     window.fetch = jest.fn(() =>
       Promise.resolve({ ok: true, json: () => Promise.resolve({}) } as unknown as Response),
     );
-    localStorage.setItem('auth', 'test-token');
     mockGetPlayerTeam.mockReturnValue(2);
     await refsOnMap.enable();
   });
@@ -5634,7 +5576,6 @@ describe('refsOnMap Item 6 style function', () => {
     delete window.ol;
     localStorage.removeItem('inventory-cache');
     localStorage.removeItem('follow');
-    localStorage.removeItem('auth');
     localStorage.removeItem('svp_refsOnMap');
     document.body.innerHTML = '';
     window.fetch = originalFetch;

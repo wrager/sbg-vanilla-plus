@@ -28,8 +28,6 @@ jest.mock('../../core/favoritesStore', () => ({
   },
 }));
 
-const AUTH_TOKEN = 'auth-test';
-
 let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
@@ -39,7 +37,6 @@ beforeEach(() => {
   lockMigrationDoneMock = false;
   setLockMigrationDoneSpy.mockClear();
   localStorage.clear();
-  localStorage.setItem('auth', AUTH_TOKEN);
 
   mockFetch = jest.fn();
   originalFetch = window.fetch;

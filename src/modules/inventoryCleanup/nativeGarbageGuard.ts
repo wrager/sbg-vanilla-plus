@@ -135,22 +135,8 @@ function unwrapGarbageFieldset(): void {
   if (note) note.remove();
 }
 
-/**
- * Шлёт `POST /api/settings { usegrb: false }`. Эндпоинт описан в
- * release-notes 1.5: общий механизм server-synced settings, payload —
- * partial update.
- *
- * Используем напрямую `fetch` (как в `inventoryApi.deleteInventoryItems`),
- * потому что игровая `apiSend` — IIFE-внутренняя функция, недоступная
- * нашему юзерскрипту извне.
- *
- * Игнорируем сетевые ошибки: модуль работает дальше, но
- * без серверного выключения. DOM-defence остаётся в силе.
- */
 async function postUsegrbFalse(): Promise<void> {
   if (usegrbPostedThisSession) return;
-  const token = localStorage.getItem('auth');
-  if (!token) return;
   // Помечаем "отправлено" ДО fetch: если в той же активной фазе модуля
   // придёт второй install (bootstrap-race), он увидит флаг и не пошлёт
   // дубликат. Сетевой сбой флаг не сбрасывает - сервер дросселирует,
@@ -160,10 +146,13 @@ async function postUsegrbFalse(): Promise<void> {
   // время disable).
   usegrbPostedThisSession = true;
   try {
+    /*
+     * Игровая apiSend закрыта внутри IIFE, поэтому используем прямой same-origin
+     * fetch с сессионной cookie (как в core/inventoryDeletion.requestInventoryDelete).
+     */
     await fetch('/api/settings', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ usegrb: false }),

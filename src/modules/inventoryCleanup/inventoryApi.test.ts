@@ -12,15 +12,12 @@ import {
   setDetectedVersionForTest,
 } from '../../core/gameVersion';
 
-const AUTH_TOKEN = 'test-token-123';
-
 let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
   setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
   localStorage.clear();
-  localStorage.setItem('auth', AUTH_TOKEN);
   mockFetch = jest.fn();
   originalFetch = window.fetch;
   Object.defineProperty(window, 'fetch', { value: mockFetch, writable: true });
@@ -294,7 +291,8 @@ describe('deleteInventoryItems', () => {
     ).rejects.toMatchObject({ reason: 'protection' });
   });
 
-  test('sends DELETE request with correct headers and body', async () => {
+  test('sends DELETE request with correct headers and body without localStorage auth token', async () => {
+    expect(localStorage.getItem('auth')).toBeNull();
     mockFetchSuccess(95);
 
     const deletions: IDeletionEntry[] = [
@@ -308,7 +306,6 @@ describe('deleteInventoryItems', () => {
     expect(mockFetch).toHaveBeenCalledWith('/api/inventory', {
       method: 'DELETE',
       headers: {
-        authorization: `Bearer ${AUTH_TOKEN}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ selection: { aaa: 3, bbb: 2 }, tab: 1 }),
@@ -368,15 +365,6 @@ describe('deleteInventoryItems', () => {
     const deletions: IDeletionEntry[] = [{ guid: 'a', type: 1, level: 1, amount: 1 }];
 
     await expect(deleteInventoryItems(deletions)).rejects.toThrow('Inventory locked');
-  });
-
-  test('throws when auth token is missing', async () => {
-    localStorage.removeItem('auth');
-
-    const deletions: IDeletionEntry[] = [{ guid: 'a', type: 1, level: 1, amount: 1 }];
-
-    await expect(deleteInventoryItems(deletions)).rejects.toThrow('Auth token not found');
-    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   test('throws on HTTP error status', async () => {

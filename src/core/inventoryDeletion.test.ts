@@ -12,8 +12,6 @@ import {
   requestInventoryDelete,
 } from './inventoryDeletion';
 
-const AUTH_TOKEN = 'test-auth';
-
 describe('requestInventoryDelete', () => {
   let originalFetch: typeof window.fetch;
   let mockFetch: jest.Mock;
@@ -21,7 +19,6 @@ describe('requestInventoryDelete', () => {
   beforeEach(() => {
     setDetectedVersionForTest(SBG_COMPATIBLE_VERSIONS[0]);
     localStorage.clear();
-    localStorage.setItem('auth', AUTH_TOKEN);
     mockFetch = jest
       .fn()
       .mockResolvedValue(new Response(JSON.stringify({ count: { total: 42 } }), { status: 200 }));
@@ -40,6 +37,27 @@ describe('requestInventoryDelete', () => {
       requestInventoryDelete({ tab: ITEM_TYPE_BROOM, selection: { b1: 1 } }),
     ).rejects.toThrow('Удаление предметов типа 4 запрещено');
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test('отправляет DELETE /api/inventory без auth-токена в localStorage и без заголовка authorization', async () => {
+    expect(localStorage.getItem('auth')).toBeNull();
+
+    const result = await requestInventoryDelete({
+      tab: ITEM_TYPE_CORE,
+      selection: { c1: 3 },
+    });
+
+    expect(result).toEqual({ total: 42 });
+    expect(mockFetch).toHaveBeenCalledWith('/api/inventory', {
+      method: 'DELETE',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        selection: { c1: 3 },
+        tab: ITEM_TYPE_CORE,
+      }),
+    });
   });
 
   test.each([null, '99.0.0'])(

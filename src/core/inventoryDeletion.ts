@@ -124,15 +124,9 @@ export async function requestInventoryDelete(
     }
   }
 
-  const token = localStorage.getItem('auth');
-  if (!token) {
-    throw new Error('Auth token not found');
-  }
-
   const response = await fetch('/api/inventory', {
     method: 'DELETE',
     headers: {
-      authorization: `Bearer ${token}`,
       'content-type': 'application/json',
     },
     body: JSON.stringify({
