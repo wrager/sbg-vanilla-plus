@@ -722,7 +722,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     setSlowSettings();
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     localStorage.setItem('inventory-cache', cache);
     makeBar();
     await loadFavoritesForTest();
@@ -947,7 +946,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     setSlowSettings();
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     // 6 ключей у point-1 + 6 у point-2; allied-лимит 5 - оба должны попасть в
     // deletions (по 1 ключу на точку при условии team=1 для обеих).
     localStorage.setItem(
@@ -1024,7 +1022,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     setSlowSettings();
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     localStorage.setItem(
       'inventory-cache',
       JSON.stringify([{ g: 'r1', t: 3, l: 'p1', a: 3, f: 0 }]),
@@ -1168,7 +1165,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     setSlowSettings();
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     localStorage.setItem(
       'inventory-cache',
       JSON.stringify([
@@ -1240,7 +1236,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     );
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     localStorage.setItem(
       'inventory-cache',
       JSON.stringify([{ g: 'r1', t: 3, l: 'point-1', a: 5, f: 0 }]),
@@ -1288,7 +1283,6 @@ describe('runSlowDelete: isProtectionFlagSupportAvailable=false блокируе
     setSlowSettings();
     setPlayerTeam(1);
     setLockMigrationDone();
-    localStorage.setItem('auth', 'test-token');
     localStorage.setItem(
       'inventory-cache',
       JSON.stringify([{ g: 'r1', t: 3, l: 'point-1', a: 8, f: null }]),

@@ -829,7 +829,6 @@ describe('inventoryCleanup module', () => {
       return Promise.resolve(makeJsonResponse({}));
     });
     Object.defineProperty(window, 'fetch', { value: fetchMock, writable: true });
-    localStorage.setItem('auth', 'test-token');
   });
 
   afterEach(() => {

@@ -59,7 +59,7 @@ Source данных миграции — IndexedDB `CUI/favorites` (тот же 
 
 Payload `{ guid: string, flag: 'favorite' | 'locked' }`. Ответ — `{ result: boolean }` напрямую, без обёртки `response`: `result === true` означает, что флаг УСТАНОВЛЕН после toggle, `false` — снят. Формат подтверждён ручным fetch'ем в DevTools (release-notes игры приводили иной формат, фактический оказался без обёртки).
 
-Игровой `apiSend` — IIFE-внутренняя функция и недоступна юзерскрипту. Используется прямой `fetch` с auth-токеном из `localStorage['auth']` (паттерн из `inventoryApi.deleteInventoryItems`).
+Игровой `apiSend` закрыт внутри IIFE и недоступен юзерскрипту, поэтому используется прямой same-origin `fetch` с сессионной cookie игры (как в `core/inventoryDeletion.requestInventoryDelete`).
 
 ## Ограничения
 

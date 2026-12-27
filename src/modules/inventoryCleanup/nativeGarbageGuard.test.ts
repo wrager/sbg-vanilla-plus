@@ -4,15 +4,12 @@ import {
   resetUsegrbPostedFlagForTest,
 } from './nativeGarbageGuard';
 
-const AUTH_TOKEN = 'test-auth-token';
-
 let originalFetch: typeof window.fetch;
 let mockFetch: jest.Mock;
 
 beforeEach(() => {
   document.body.innerHTML = '';
   localStorage.clear();
-  localStorage.setItem('auth', AUTH_TOKEN);
 
   mockFetch = jest.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
   originalFetch = window.fetch;
@@ -119,26 +116,19 @@ describe('installNativeGarbageGuard — DOM defence', () => {
   });
 });
 
-describe('installNativeGarbageGuard — сторона API', () => {
-  test('шлёт POST /api/settings { usegrb: false } с auth-токеном', () => {
+describe('installNativeGarbageGuard - сторона API', () => {
+  test('шлёт POST /api/settings { usegrb: false } без auth-токена в localStorage и без заголовка authorization', () => {
+    expect(localStorage.getItem('auth')).toBeNull();
     createGarbageSection();
     installNativeGarbageGuard();
 
     expect(mockFetch).toHaveBeenCalledWith('/api/settings', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${AUTH_TOKEN}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ usegrb: false }),
     });
-  });
-
-  test('без auth-токена POST не отправляется', () => {
-    localStorage.removeItem('auth');
-    createGarbageSection();
-    installNativeGarbageGuard();
-    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   test('сетевая ошибка не ломает install (DOM-defence остаётся)', async () => {

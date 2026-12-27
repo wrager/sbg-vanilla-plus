@@ -149,8 +149,6 @@ function unwrapGarbageFieldset(): void {
  */
 async function postUsegrbFalse(): Promise<void> {
   if (usegrbPostedThisSession) return;
-  const token = localStorage.getItem('auth');
-  if (!token) return;
   // Помечаем "отправлено" ДО fetch: если в той же активной фазе модуля
   // придёт второй install (bootstrap-race), он увидит флаг и не пошлёт
   // дубликат. Сетевой сбой флаг не сбрасывает - сервер дросселирует,
@@ -163,7 +161,6 @@ async function postUsegrbFalse(): Promise<void> {
     await fetch('/api/settings', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({ usegrb: false }),
