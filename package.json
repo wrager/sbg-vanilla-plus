@@ -55,6 +55,6 @@
     "typescript": "npm:@typescript/typescript6@~6.0.2",
     "typescript-eslint": "^8.71.2",
     "vite": "^8.3.4",
-    "vite-plugin-monkey": "^8.1.1"
+    "vite-plugin-monkey": "^9.0.0"
   }
 }
